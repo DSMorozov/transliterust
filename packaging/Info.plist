@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- Fixed for good: settings and the Accessibility permission are tied to it. -->
+    <key>CFBundleIdentifier</key>
+    <string>local.transliterust</string>
+    <key>CFBundleName</key>
+    <string>Transliterust</string>
+    <key>CFBundleDisplayName</key>
+    <string>Transliterust</string>
+    <key>CFBundleExecutable</key>
+    <string>transliterust</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <!-- scripts/bundle.sh replaces both versions with the one from Cargo.toml. -->
+    <key>CFBundleShortVersionString</key>
+    <string>0.0.0</string>
+    <key>CFBundleVersion</key>
+    <string>0.0.0</string>
+    <!-- Required by SMAppService (launch at login). -->
+    <key>LSMinimumSystemVersion</key>
+    <string>13.0</string>
+    <!-- Menu bar only: no Dock icon, no application menu. -->
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSPrincipalClass</key>
+    <string>NSApplication</string>
+</dict>
+</plist>
