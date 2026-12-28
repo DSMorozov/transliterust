@@ -1,14 +1,266 @@
 //! Posting key events (slice S5).
+//!
+//! Every posted event carries a marker in `kCGEventSourceUserData`, so that the event tap
+//! can tell our own keys from the user's. Events are posted at the HID tap with no delay
+//! between them (measured: nothing is lost or reordered).
+//!
+//! Posting needs the Accessibility permission; without it the system drops the events
+//! silently. Nothing here is logged: the events carry what the user typed.
+
+use objc2_core_foundation::CFRetained;
+use objc2_core_graphics::{
+    CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation,
+    CGEventType,
+};
 
 use crate::core::types::{Chord, OutChar};
 use crate::platform::Injector;
 
-/// Stub until slice S5.
+/// Marker of the keys that replace text: the tap passes them through and ignores them.
+pub const OWN_MARK: i64 = 0x5452_5301;
+/// Marker of re-posted user keys: the tap records them but does not hold them again.
+pub const REPLAY_MARK: i64 = 0x5452_5303;
+
+const BACKSPACE_CODE: u16 = 51;
+const C_CODE: u16 = 8;
+const V_CODE: u16 = 9;
+
+/// One event of our own: a key going down or up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Post {
+    code: u16,
+    down: bool,
+    ch: Option<char>,
+    flags: CGEventFlags,
+}
+
+fn press(code: u16, ch: Option<char>, flags: CGEventFlags) -> [Post; 2] {
+    [true, false].map(|down| Post {
+        code,
+        down,
+        ch,
+        flags,
+    })
+}
+
+/// `erase` Backspaces, then one press per character with the real key code and an explicit
+/// string. No modifier flags: the string alone decides the character.
+fn type_over_posts(erase: usize, out: &[OutChar]) -> Vec<Post> {
+    let none = CGEventFlags(0);
+    let erased = (0..erase).flat_map(|_| press(BACKSPACE_CODE, None, none));
+    let typed = out
+        .iter()
+        .flat_map(|c| press(c.code.unwrap_or(0), Some(c.ch), none));
+    erased.chain(typed).collect()
+}
+
+fn chord_posts(chord: Chord) -> [Post; 2] {
+    let code = match chord {
+        Chord::Copy => C_CODE,
+        Chord::Paste => V_CODE,
+    };
+    press(code, None, CGEventFlags::MaskCommand)
+}
+
+fn event_source() -> Option<CFRetained<CGEventSource>> {
+    CGEventSource::new(CGEventSourceStateID::Private)
+}
+
+fn mark(event: &CGEvent, marker: i64) {
+    CGEvent::set_integer_value_field(Some(event), CGEventField::EventSourceUserData, marker);
+}
+
+fn own_event(source: Option<&CGEventSource>, post: &Post) -> Option<CFRetained<CGEvent>> {
+    let event = CGEvent::new_keyboard_event(source, post.code, post.down)?;
+    CGEvent::set_flags(Some(&event), post.flags);
+    if let Some(ch) = post.ch {
+        let mut buffer = [0; 2];
+        let units = ch.encode_utf16(&mut buffer);
+        // SAFETY: the pointer and length describe `units`, which outlives the call.
+        unsafe {
+            CGEvent::keyboard_set_unicode_string(Some(&event), units.len() as _, units.as_ptr());
+        }
+    }
+    mark(&event, OWN_MARK);
+    Some(event)
+}
+
+fn post_own(posts: &[Post]) {
+    let source = event_source();
+    for post in posts {
+        match own_event(source.as_deref(), post) {
+            Some(event) => CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event)),
+            None => log::warn!("could not create a key event"),
+        }
+    }
+}
+
+/// What is kept of a held user key, to build it anew later.
+///
+/// The original event is not re-posted: a marker set on a copy has no effect, and the copy
+/// may carry the text of the previous layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UserKey {
+    pub kind: CGEventType,
+    pub code: u16,
+    pub flags: CGEventFlags,
+    pub autorepeat: i64,
+    pub t_ns: u64,
+}
+
+impl UserKey {
+    pub(crate) fn read(kind: CGEventType, event: &CGEvent) -> Self {
+        let field = |field| CGEvent::integer_value_field(Some(event), field);
+        Self {
+            kind,
+            code: field(CGEventField::KeyboardEventKeycode) as u16,
+            flags: CGEvent::flags(Some(event)),
+            autorepeat: field(CGEventField::KeyboardEventAutorepeat),
+            t_ns: CGEvent::timestamp(Some(event)),
+        }
+    }
+
+    fn rebuild(&self, source: Option<&CGEventSource>) -> Option<CFRetained<CGEvent>> {
+        let down = self.kind != CGEventType::KeyUp;
+        let event = CGEvent::new_keyboard_event(source, self.code, down)?;
+        // A modifier is reported as FlagsChanged, not as a key going down or up.
+        CGEvent::set_type(Some(&event), self.kind);
+        CGEvent::set_flags(Some(&event), self.flags);
+        CGEvent::set_integer_value_field(
+            Some(&event),
+            CGEventField::KeyboardEventAutorepeat,
+            self.autorepeat,
+        );
+        // The time of the real press, which the double-tap detector measures.
+        CGEvent::set_timestamp(Some(&event), self.t_ns);
+        mark(&event, REPLAY_MARK);
+        Some(event)
+    }
+}
+
+/// Re-posts held user keys in order.
+pub(crate) fn post_replay(keys: &[UserKey]) {
+    let source = event_source();
+    for key in keys {
+        match key.rebuild(source.as_deref()) {
+            Some(event) => CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event)),
+            None => log::warn!("could not rebuild a held key"),
+        }
+    }
+}
+
+/// Types replacement text and shortcuts into the application in front.
 #[derive(Debug, Default)]
 pub struct MacInjector {}
 
 impl Injector for MacInjector {
-    fn type_over(&self, _erase: usize, _out: &[OutChar]) {}
+    fn type_over(&self, erase: usize, out: &[OutChar]) {
+        post_own(&type_over_posts(erase, out));
+    }
 
-    fn chord(&self, _chord: Chord) {}
+    fn chord(&self, chord: Chord) {
+        post_own(&chord_posts(chord));
+    }
+}
+
+// Events are created and read back, never posted.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::types::Mods;
+
+    fn out(ch: char, code: Option<u16>) -> OutChar {
+        OutChar {
+            ch,
+            code,
+            mods: Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        }
+    }
+
+    fn marker(event: &CGEvent) -> i64 {
+        CGEvent::integer_value_field(Some(event), CGEventField::EventSourceUserData)
+    }
+
+    fn text(event: &CGEvent) -> String {
+        let mut units = [0u16; 8];
+        let mut length = 0;
+        // SAFETY: the buffer holds `units.len()` units and both pointers are valid.
+        unsafe {
+            CGEvent::keyboard_get_unicode_string(
+                Some(event),
+                units.len() as _,
+                &mut length,
+                units.as_mut_ptr(),
+            );
+        }
+        String::from_utf16_lossy(&units[..length as usize])
+    }
+
+    #[test]
+    fn erases_then_types_one_press_per_character() {
+        let posts = type_over_posts(2, &[out('П', Some(5)), out('😀', None)]);
+        let summary: Vec<_> = posts.iter().map(|p| (p.code, p.down, p.ch)).collect();
+        assert_eq!(
+            summary,
+            [
+                (51, true, None),
+                (51, false, None),
+                (51, true, None),
+                (51, false, None),
+                (5, true, Some('П')),
+                (5, false, Some('П')),
+                (0, true, Some('😀')),
+                (0, false, Some('😀')),
+            ]
+        );
+        assert!(posts.iter().all(|p| p.flags == CGEventFlags(0)));
+    }
+
+    #[test]
+    fn chords_are_command_presses() {
+        for (chord, code) in [(Chord::Copy, 8), (Chord::Paste, 9)] {
+            let posts = chord_posts(chord);
+            assert_eq!(
+                posts.map(|p| (p.code, p.down)),
+                [(code, true), (code, false)]
+            );
+            assert!(posts.iter().all(|p| p.flags == CGEventFlags::MaskCommand));
+        }
+    }
+
+    #[test]
+    fn own_events_carry_the_marker_and_the_string() {
+        let source = event_source();
+        for post in press(5, Some('😀'), CGEventFlags(0)) {
+            let event = own_event(source.as_deref(), &post).expect("event");
+            assert_eq!(marker(&event), OWN_MARK);
+            assert_eq!(text(&event), "😀");
+            assert_eq!(UserKey::read(CGEventType::KeyDown, &event).code, 5);
+        }
+    }
+
+    #[test]
+    fn rebuilt_keys_keep_the_key_and_get_the_replay_marker() {
+        let source = event_source();
+        for (kind, code, flags) in [
+            (CGEventType::KeyDown, 4, CGEventFlags::MaskShift),
+            (CGEventType::KeyUp, 4, CGEventFlags(0)),
+            (CGEventType::FlagsChanged, 56, CGEventFlags(0x0002_0002)),
+        ] {
+            let key = UserKey {
+                kind,
+                code,
+                flags,
+                autorepeat: 1,
+                t_ns: 12_345,
+            };
+            let event = key.rebuild(source.as_deref()).expect("event");
+            assert_eq!(marker(&event), REPLAY_MARK);
+            assert_eq!(CGEvent::r#type(Some(&event)), kind);
+            assert_eq!(UserKey::read(kind, &event), key);
+        }
+    }
 }

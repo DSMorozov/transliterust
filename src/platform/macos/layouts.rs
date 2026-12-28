@@ -179,10 +179,10 @@ fn select_pair(maps: Vec<LayoutMap>, preferred: Option<&(String, String)>) -> Op
     })
 }
 
-/// Keys of the main block that can type a character, including the two JIS ones.
-/// The numeric keypad is left out so that a digit maps back to one key only.
+/// Every key that can type a character: the main block, the numeric keypad and the JIS
+/// keys. `LayoutMap::keys_by_char` maps a character back to the main block first.
 fn key_codes() -> impl Iterator<Item = u16> {
-    (0..=50).chain([93, 94])
+    0..=94
 }
 
 /// The eight combinations of Shift, Caps Lock and Option.
@@ -342,6 +342,7 @@ fn select_source(source_id: &str) -> Result<(), i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::types::KeyStroke;
 
     fn map(source: &str, letters: &str) -> LayoutMap {
         let mut map = LayoutMap::new(LayoutId(1), source, source);
@@ -445,7 +446,32 @@ mod tests {
         };
         assert_eq!(table.char_for(0, Mods::default()), Some('a'));
         assert_eq!(table.char_for(0, shift), Some('A'));
-        assert_eq!(table.char_for(83, Mods::default()), None, "keypad");
+        assert_eq!(table.char_for(83, Mods::default()), Some('1'), "keypad");
+    }
+
+    #[test]
+    fn word_with_keypad_digits_keeps_its_length() {
+        // `a` on the main block, then `1` on the main block and on the keypad.
+        let layout = |id, letter| {
+            let mut table = LayoutMap::new(LayoutId(id), "t", "t");
+            fill_table(&mut table, |code, state| match (code, state) {
+                (0, 0) => Some(letter),
+                (18, 0) | (84, 0) => Some('1'),
+                _ => None,
+            });
+            table
+        };
+        let pair = LayoutPair {
+            first: layout(1, 'a'),
+            second: layout(2, 'ф'),
+        };
+        let typed = [0, 84, 18].map(|code| KeyStroke {
+            code,
+            mods: Mods::default(),
+            layout: LayoutId(1),
+        });
+        assert_eq!(pair.render(&typed, LayoutId(2)), "ф11");
+        assert_eq!(pair.first.keys_by_char()[&'1'].0, 18);
     }
 
     #[test]
