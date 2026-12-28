@@ -1,0 +1,4 @@
+/target/
+/.claude_artifacts/
+.claude/settings.local.json
+.DS_Store
