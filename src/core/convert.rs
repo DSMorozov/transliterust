@@ -82,7 +82,7 @@ impl LayoutPair {
     }
 }
 
-/// Tables have no Caps+Option layer, so Caps is ignored if the exact combination is absent.
+/// A table need not have every combination, so Caps is ignored if the exact one is absent.
 fn char_of(map: &LayoutMap, key: &KeyStroke) -> Option<char> {
     map.char_for(key.code, key.mods).or_else(|| {
         let without_caps = Mods {
