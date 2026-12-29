@@ -127,6 +127,8 @@ names!(
         ClipboardNotText = "drag_clipboard_not_plain_text",
         SeveralLines = "drag_selection_several_lines",
         LineNotKnown = "terminal_line_not_typed_from_its_start",
+        SwitchedAway = "terminal_line_continued_after_switching_application",
+        TypedElsewhere = "terminal_typed_in_another_field",
         TooShort = "drag_selection_too_short",
         DoubleClick = "terminal_double_click_selection_not_readable",
         NoMemoryHere = "no_field_memory_in_this_application",

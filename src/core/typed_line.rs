@@ -11,6 +11,8 @@ use crate::core::types::{
 
 /// The key that in Claude Code turns the Enter after it into a line break.
 const BACKSLASH_CODE: u16 = 42;
+/// C: the `NewLine` of Ctrl+C, which unlike Enter is never taken by a suggestion or a question.
+const INTERRUPT_CODE: u16 = 8;
 
 /// Most keys remembered; the oldest are dropped first.
 pub const CAPACITY: usize = 256;
@@ -27,6 +29,11 @@ pub struct TypedLine {
     cursor_unsure: bool,
     /// See `LineSnapshot::known_from_start`.
     known_from_start: bool,
+    /// An Enter was pressed on a line that was not known: it may have been taken by something
+    /// else, with the cursor inside older text, so only the next one makes the line known.
+    enter_seen: bool,
+    /// See `LineSnapshot::switched_away`.
+    switched_away: bool,
 }
 
 impl TypedLine {
@@ -53,31 +60,56 @@ impl TypedLine {
                 }
                 KeyClass::Backspace => self.backspace(),
                 KeyClass::Copy if app == AppKind::Terminal => {}
-                KeyClass::Reset | KeyClass::Switch | KeyClass::Copy => self.restart(),
-                KeyClass::NewLine => {
-                    let continued = self
-                        .keys
-                        .last()
-                        .is_some_and(|key| key.code == BACKSLASH_CODE);
+                KeyClass::Switch => {
                     self.restart();
-                    self.known_from_start = !continued;
+                    self.switched_away = true;
                 }
+                KeyClass::Reset | KeyClass::Copy => self.restart(),
+                KeyClass::NewLine => self.new_line(stroke.code),
                 KeyClass::Unseen => self.lose(),
             },
             // A terminal click usually leaves the cursor in place: the keys are kept to
             // locate a selection, but they are no longer part of the last word.
             InputEvent::MouseDown { .. } if app == AppKind::Terminal => {
                 // With nothing remembered the click may go into text that was never seen.
-                self.known_from_start &= !self.keys.is_empty();
+                if self.keys.is_empty() {
+                    self.known_from_start = false;
+                    self.enter_seen = false;
+                }
                 self.boundary = self.keys.len();
                 self.state = EditState::Suspect;
             }
-            InputEvent::MouseDown { .. } | InputEvent::FocusChanged | InputEvent::Interrupted => {
+            InputEvent::MouseDown { .. } | InputEvent::Interrupted => self.restart(),
+            InputEvent::FocusChanged => {
                 self.restart();
+                self.switched_away = true;
+            }
+            InputEvent::MouseEdit { .. } => {
+                self.known_from_start = false;
+                self.enter_seen = false;
             }
             InputEvent::LeftShift { .. }
             | InputEvent::OtherModifier { .. }
             | InputEvent::Dragged { .. } => {}
+        }
+    }
+
+    fn new_line(&mut self, code: u16) {
+        // A backslash before Enter breaks the line inside the input.
+        let continued = self
+            .keys
+            .last()
+            .is_some_and(|key| key.code == BACKSLASH_CODE);
+        let trusted = code == INTERRUPT_CODE || self.known_from_start || self.enter_seen;
+        self.restart();
+        if continued {
+            return;
+        }
+        if trusted {
+            self.known_from_start = true;
+            self.switched_away = false;
+        } else {
+            self.enter_seen = true;
         }
     }
 
@@ -89,6 +121,7 @@ impl TypedLine {
             boundary: self.boundary,
             cursor_unsure: self.cursor_unsure,
             known_from_start: self.known_from_start,
+            switched_away: self.switched_away,
         }
     }
 
@@ -151,6 +184,7 @@ impl TypedLine {
         self.boundary = 0;
         self.cursor_unsure = false;
         self.known_from_start = false;
+        self.enter_seen = false;
         self.state = EditState::Unknown;
     }
 
@@ -340,7 +374,12 @@ mod tests {
         for event in [InputEvent::FocusChanged, InputEvent::Interrupted] {
             let mut line = typed(&[1, 2]);
             line.on_event(&event, AppKind::Terminal);
-            assert_eq!(line.snapshot(), LineSnapshot::default(), "{event:?}");
+            let cleared = LineSnapshot {
+                // Only the switch is noted, for the log.
+                switched_away: event == InputEvent::FocusChanged,
+                ..LineSnapshot::default()
+            };
+            assert_eq!(line.snapshot(), cleared, "{event:?}");
         }
     }
 

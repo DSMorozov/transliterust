@@ -74,6 +74,11 @@ pub enum InputEvent {
     MouseDown {
         t_ns: u64,
     },
+    /// A button that may paste, move the cursor or change the place: any but the left one, or
+    /// the left one in the menu bar. It follows the `MouseDown` of that button.
+    MouseEdit {
+        t_ns: u64,
+    },
     /// The left button went up after it was dragged.
     Dragged {
         t_ns: u64,
@@ -117,6 +122,8 @@ pub struct LineSnapshot {
     /// Everything on the current input line was typed since a plain Enter or Ctrl+C, so
     /// `keys` is the whole line and reaches its end. Trusted in terminals only.
     pub known_from_start: bool,
+    /// The user has been in another application since the line was last known.
+    pub switched_away: bool,
 }
 
 /// Answer to "is there a selection?".

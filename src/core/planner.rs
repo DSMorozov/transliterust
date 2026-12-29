@@ -192,6 +192,38 @@ pub fn occurrences(line: &LineSnapshot, selected: &str, pair: &LayoutPair) -> us
         .count()
 }
 
+/// The keys of a line whose end `old` was replaced with `new`: the same physical keys, each in
+/// the layout that shows the new character. `None` if that cannot be told.
+pub fn retyped(
+    keys: &[KeyStroke],
+    old: &str,
+    new: &str,
+    pair: &LayoutPair,
+) -> Option<Vec<KeyStroke>> {
+    let count = old.chars().count();
+    if new.chars().count() != count {
+        return None;
+    }
+    let shows = |key: KeyStroke, ch: char| {
+        pair.render(std::slice::from_ref(&key), key.layout)
+            .chars()
+            .eq([ch])
+    };
+    keys.get(keys.len().checked_sub(count)?..)?
+        .iter()
+        .zip(old.chars().zip(new.chars()))
+        .map(|(&key, (was, is))| {
+            if !shows(key, was) {
+                return None;
+            }
+            [key.layout, pair.first.id, pair.second.id]
+                .into_iter()
+                .map(|layout| KeyStroke { layout, ..key })
+                .find(|&candidate| shows(candidate, is))
+        })
+        .collect()
+}
+
 /// A terminal selection is visual only: it can be replaced only if it stands exactly once in
 /// the line being typed. Returns the end of the line from the selection on, before and after.
 pub fn terminal_tail(

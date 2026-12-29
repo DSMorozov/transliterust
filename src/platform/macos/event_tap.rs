@@ -19,10 +19,12 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use objc2_core_foundation::CGPoint;
 use objc2_core_foundation::{CFMachPort, CFRetained, CFRunLoop, kCFRunLoopDefaultMode};
 use objc2_core_graphics::{
-    CGEvent, CGEventField, CGEventFlags, CGEventTapCallBack, CGEventTapLocation, CGEventTapOptions,
-    CGEventTapPlacement, CGEventTapProxy, CGEventType,
+    CGDisplayBounds, CGError, CGEvent, CGEventField, CGEventFlags, CGEventTapCallBack,
+    CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType,
+    CGGetDisplaysWithPoint,
 };
 
 use crate::core::drag::Tracker;
@@ -44,6 +46,8 @@ const HEALTH_PERIOD: Duration = Duration::from_secs(5);
 
 const LEFT_SHIFT_CODE: u16 = 56;
 const COPY_CODE: u16 = 8;
+/// Points from the top of a display that count as the menu bar; more than it is high.
+const MENU_BAR_HEIGHT: f64 = 40.0;
 /// C: with Control it ends the command line.
 const INTERRUPT_CODE: u16 = 8;
 /// Enter, and Enter of the keypad.
@@ -526,10 +530,12 @@ impl Context {
                 drag.press(at.x, at.y);
             }
             drop(drag);
-            self.shared.notify(mouse_event(
-                CGEvent::flags(Some(event)),
-                CGEvent::timestamp(Some(event)),
-            ));
+            let t_ns = CGEvent::timestamp(Some(event));
+            self.shared
+                .notify(mouse_event(CGEvent::flags(Some(event)), t_ns));
+            if kind != CGEventType::LeftMouseDown || in_menu_bar(at) {
+                self.shared.notify(InputEvent::MouseEdit { t_ns });
+            }
         }
     }
 
@@ -568,6 +574,16 @@ fn mouse_event(flags: CGEventFlags, t_ns: u64) -> InputEvent {
     } else {
         InputEvent::MouseDown { t_ns }
     }
+}
+
+/// Whether the point is at the top of its display, where the menu bar is.
+fn in_menu_bar(at: CGPoint) -> bool {
+    let (mut display, mut found) = (0, 0);
+    // SAFETY: room for one display is given.
+    let asked = unsafe { CGGetDisplaysWithPoint(at, 1, &mut display, &mut found) };
+    asked == CGError::Success
+        && found > 0
+        && at.y - CGDisplayBounds(display).origin.y < MENU_BAR_HEIGHT
 }
 
 fn is_disabled_notice(kind: CGEventType) -> bool {
@@ -846,6 +862,7 @@ fn classify(key: &UserKey, text: &[u16], expected: Option<char>, replayed: bool)
         let copies = has(key, CGEventFlags::MaskCommand)
             && !has(key, CGEventFlags::MaskControl)
             && !has(key, CGEventFlags::MaskAlternate)
+            && !has(key, CGEventFlags::MaskShift)
             && key.code == COPY_CODE;
         if copies {
             return KeyClass::Copy;
@@ -1099,6 +1116,9 @@ mod tests {
         );
         assert_eq!(class(17, CGEventFlags::MaskCommand, "t"), KeyClass::Reset);
         assert_eq!(class(8, CGEventFlags::MaskCommand, "c"), KeyClass::Copy);
+        // The usual hot key of a clipboard manager.
+        let managed = CGEventFlags(CGEventFlags::MaskCommand.0 | CGEventFlags::MaskShift.0);
+        assert_eq!(class(8, managed, "c"), KeyClass::Reset);
         assert_eq!(
             class(8, CGEventFlags::MaskControl, "\u{3}"),
             KeyClass::NewLine

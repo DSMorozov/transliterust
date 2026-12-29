@@ -1,6 +1,6 @@
 //! The engine behind the event tap and the worker that carries out a plan (slice S9).
 //!
-//! [`Engine`] runs on the tap thread: it follows the typed line and, on a trigger, acts a
+//! [`Engine`] runs on the tap thread: it follows the typed line and, on a trigger, sends a
 //! [`Job`] to the worker and asks for the user's keys to be held. [`Worker`] runs on its own
 //! thread: it replaces the word, switches the layout and releases the keys, also on failure.
 //! Typed text is never logged.
@@ -95,6 +95,8 @@ pub struct Line {
     /// one, taken by the worker.
     presses: u64,
     count_at_press: Option<isize>,
+    /// Terminals: the focused element when the latest word was started.
+    home: Option<FieldId>,
 }
 
 /// What is kept for a field that was left.
@@ -273,6 +275,10 @@ pub enum Job {
     Forget,
     /// A button went down in a terminal: take the clipboard's change count for this press.
     Press(u64),
+    /// A word was started in a terminal: note where.
+    Home(u64),
+    /// Cmd+C while the copy of a drag is remembered.
+    CopyAgain,
     /// The mouse was dragged in a terminal: watch for the copy of the program.
     Watch,
     /// The application quits: put the clipboard back and say so.
@@ -410,9 +416,8 @@ impl<L: LayoutProvider> Engine<L> {
             && front.kind == AppKind::Terminal
         {
             line.acts += 1;
-            if let Some(watch) = line.drag.as_mut() {
-                watch.expect_again(Instant::now());
-                let _ = self.jobs.send(Job::Watch);
+            if line.drag.is_some() {
+                let _ = self.jobs.send(Job::CopyAgain);
             }
         } else {
             line.apply(seen, front.kind);
@@ -428,6 +433,13 @@ impl<L: LayoutProvider> Engine<L> {
                     let before = line.count_at_press.take();
                     line.drag = Some(drag::Watch::new(before, Instant::now()));
                     let _ = self.jobs.send(Job::Watch);
+                }
+                InputEvent::Key {
+                    class: KeyClass::Character,
+                    ..
+                } if line.typed.starts_word() => {
+                    line.home = None;
+                    let _ = self.jobs.send(Job::Home(line.serial));
                 }
                 _ => {}
             }
@@ -603,7 +615,12 @@ fn in_order(jobs: impl Iterator<Item = Job>) -> VecDeque<Job> {
     let (mut forget, mut identify) = (false, None);
     for job in jobs {
         match job {
-            Job::Operation(_) | Job::Settle(_) | Job::Press(_) | Job::Watch => {
+            Job::Operation(_)
+            | Job::Settle(_)
+            | Job::Press(_)
+            | Job::Home(_)
+            | Job::CopyAgain
+            | Job::Watch => {
                 ordered.push_back(job);
             }
             Job::Identify(_) => identify = Some(job),
@@ -703,6 +720,25 @@ where
         })
     }
 
+    fn note_home(&self, serial: u64) {
+        let field = self.screen.field(SCREEN_LIMIT);
+        let mut line = self.shared.line();
+        if line.serial == serial {
+            line.home = field;
+        }
+    }
+
+    /// The window for the copy is opened again only while the clipboard still holds the copy of
+    /// the drag, so that nothing another program put there is taken up.
+    fn expect_copy_again(&self) {
+        let count = self.clipboard.change_count();
+        if let Some(watch) = self.shared.line().drag.as_mut()
+            && watch.check(count).is_ok()
+        {
+            watch.expect_again(Instant::now());
+        }
+    }
+
     fn note_press(&self, press: u64) {
         let count = self.clipboard.change_count();
         let mut line = self.shared.line();
@@ -762,6 +798,8 @@ where
             Job::Identify(serial) => self.identify(serial),
             Job::Forget => self.forget_field(),
             Job::Press(press) => self.note_press(press),
+            Job::Home(serial) => self.note_home(serial),
+            Job::CopyAgain => self.expect_copy_again(),
             // The follow-up does the watching.
             Job::Watch => {}
             Job::Settle(done) => {
@@ -916,7 +954,22 @@ where
             let to_end = from_drag || (rule.clicks_move_cursor && job.details.get().clicks > 1);
             // Ctrl+E and Backspaces erase the right text only if the keys are the whole line.
             if to_end && !job.line.known_from_start {
-                return self.refuse(job, Rule::LineNotKnown);
+                let why = if job.line.switched_away {
+                    Rule::SwitchedAway
+                } else {
+                    Rule::LineNotKnown
+                };
+                return self.refuse(job, why);
+            }
+            // Another tab or split of the terminal has another line.
+            if to_end
+                && let Some(home) = self.shared.line().home
+                && self
+                    .screen
+                    .field(SCREEN_LIMIT)
+                    .is_some_and(|field| field != home)
+            {
+                return self.refuse(job, Rule::TypedElsewhere);
             }
             let tail =
                 planner::terminal_tail(&job.line, &selected, &converted.text, &job.pair, rule);
@@ -1345,7 +1398,20 @@ where
         {
             let mut line = self.shared.line();
             let unchanged = line.events == job.events;
-            line.typed.lose();
+            // In a terminal the line stays known with its new content, so that another word of
+            // it can be converted.
+            let terminal = job.app == AppKind::Terminal && unchanged;
+            match terminal
+                .then(|| planner::retyped(&job.line.keys, &replaced.old, &replaced.new, &job.pair))
+                .flatten()
+            {
+                Some(keys) => {
+                    let count = keys.len();
+                    line.typed.replace_tail(count, &keys);
+                    line.clicks = 0;
+                }
+                None => line.typed.lose(),
+            }
             line.drag = None;
             // A click during the operation: the cursor may be anywhere.
             line.replaced = unchanged.then_some((job.events, replaced));
@@ -2092,7 +2158,7 @@ mod tests {
         // Not in the typed line.
         let mut rig = Rig::new();
         front(&rig, GHOSTTY);
-        enter(&mut rig);
+        interrupt(&mut rig);
         rig.typed(&[5]);
         click(&mut rig);
         selected(&rig, "hh");
@@ -2459,6 +2525,8 @@ mod tests {
                 Job::Operation(_) => "operation".into(),
                 Job::Settle(_) => "settle".into(),
                 Job::Press(_) => "press".into(),
+                Job::Home(_) => "home".into(),
+                Job::CopyAgain => "copy again".into(),
                 Job::Watch => "watch".into(),
             })
             .collect();
@@ -2872,10 +2940,16 @@ mod tests {
         key_event(rig, 36, KeyClass::NewLine);
     }
 
+    /// Ctrl+C: the line is known from here.
+    fn interrupt(rig: &mut Rig) {
+        key_event(rig, 8, KeyClass::NewLine);
+    }
+
     /// Seven keys, "gh hbgh", typed in `id` on a new command line.
     fn prompt(id: &str) -> Rig {
         let mut rig = Rig::new();
         front(&rig, id);
+        interrupt(&mut rig);
         enter(&mut rig);
         rig.typed(&[5, 4, SPACE, 4, 11, 5, 4]);
         rig
@@ -2969,6 +3043,7 @@ mod tests {
         assert!(rig.worker.follow_up());
         thread::sleep(drag::COPY_WINDOW + Duration::from_millis(20));
         key_event(&mut rig, 8, KeyClass::Copy);
+        serve(&mut rig);
         program_copies(&rig, "hb", None);
         assert_eq!(
             run_selection(&mut rig),
@@ -3090,7 +3165,12 @@ mod tests {
             dragged(&mut rig);
             program_copies(&rig, "hb", None);
             assert_eq!(run_selection(&mut rig), ["beep", "release"], "{name}");
-            assert_eq!(record(&rig).1[3], UNKNOWN, "{name}");
+            let rule = if name.starts_with("back to a draft") {
+                "terminal_line_continued_after_switching_application"
+            } else {
+                UNKNOWN
+            };
+            assert_eq!(record(&rig).1[3], rule, "{name}");
             // Double clicked, the terminal reports the selection.
             let mut rig = prompt(GHOSTTY);
             happens(&mut rig);
@@ -3100,11 +3180,12 @@ mod tests {
             selected(&rig, "hb");
             screen_after(&rig, "");
             assert_eq!(run_selection(&mut rig), ["beep", "release"], "{name}");
-            assert_eq!(record(&rig).1[3], UNKNOWN, "{name}");
+            assert_eq!(record(&rig).1[3], rule, "{name}");
         }
-        // A plain Enter makes the line known again.
+        // A second Enter makes the line known again.
         let mut rig = prompt(GHOSTTY);
         key_event(&mut rig, 123, KeyClass::Unseen);
+        enter(&mut rig);
         enter(&mut rig);
         rig.typed(&[4, 11]);
         dragged(&mut rig);
@@ -3204,5 +3285,123 @@ mod tests {
         program_copies(&rig, "hb", None);
         thread::sleep(drag::COPY_WINDOW + Duration::from_millis(20));
         sound(&mut rig, "drag_clipboard_changed_again");
+    }
+
+    /// Types "hb" after `rig`'s line, drags over it and asks: what was done, and the rule.
+    fn drag_hb(rig: &mut Rig) -> (Vec<String>, &'static str) {
+        rig.typed(&[SPACE, 4, 11]);
+        dragged(rig);
+        program_copies(rig, "hb", None);
+        let done = run_selection(rig);
+        (done, record(rig).1[3])
+    }
+
+    const CONVERTED: [&str; 4] = ["LineEnd", "type 2 ри", "select 2", "release"];
+
+    #[test]
+    fn an_enter_on_an_unknown_line_does_not_make_it_known() {
+        fn arrow_then(rig: &mut Rig, codes: &[u16]) {
+            key_event(rig, 123, KeyClass::Unseen);
+            rig.typed(codes);
+            enter(rig);
+        }
+        // A suggestion, a question or a backslash takes the Enter.
+        for codes in [&[5_u16, 4][..], &[], &[42]] {
+            let mut rig = prompt(GHOSTTY);
+            arrow_then(&mut rig, codes);
+            assert_eq!(drag_hb(&mut rig).1, UNKNOWN, "{codes:?}");
+            // The next Enter does, and so does Ctrl+C.
+            enter(&mut rig);
+            assert_eq!(drag_hb(&mut rig).0, CONVERTED, "{codes:?}");
+            let mut rig = prompt(GHOSTTY);
+            arrow_then(&mut rig, codes);
+            interrupt(&mut rig);
+            assert_eq!(drag_hb(&mut rig).0, CONVERTED, "{codes:?}");
+        }
+        // Back from another application: one Enter is not enough, and the log says why.
+        let switched = "terminal_line_continued_after_switching_application";
+        let mut rig = prompt(GHOSTTY);
+        rig.engine.handle(&InputEvent::FocusChanged, false);
+        assert_eq!(drag_hb(&mut rig).1, switched);
+        enter(&mut rig);
+        assert_eq!(drag_hb(&mut rig).1, switched);
+        enter(&mut rig);
+        assert_eq!(drag_hb(&mut rig).0, CONVERTED);
+    }
+
+    #[test]
+    fn other_buttons_other_places_and_a_second_line_give_the_sound() {
+        // A right click or a menu bar click: a paste may follow.
+        let mut rig = prompt(GHOSTTY);
+        click(&mut rig);
+        rig.engine.handle(&InputEvent::MouseEdit { t_ns: 0 }, false);
+        dragged(&mut rig);
+        program_copies(&rig, "hb", None);
+        sound(&mut rig, UNKNOWN);
+        // Another tab: the focused element is not the one the word was typed in.
+        let field = |element| {
+            Some(FieldId {
+                pid: 1,
+                window: 1,
+                element,
+            })
+        };
+        for (there, refused) in [(2, true), (1, false)] {
+            let mut rig = prompt(GHOSTTY);
+            *rig.worker.screen.field.lock().unwrap() = field(1);
+            rig.typed(&[SPACE, 5]);
+            serve(&mut rig);
+            *rig.worker.screen.field.lock().unwrap() = field(there);
+            click(&mut rig);
+            dragged(&mut rig);
+            program_copies(&rig, "hb", None);
+            if refused {
+                sound(&mut rig, "terminal_typed_in_another_field");
+            } else {
+                assert_eq!(run_selection(&mut rig)[0], "LineEnd");
+            }
+        }
+        // Two lines.
+        let mut rig = prompt(GHOSTTY);
+        key_event(&mut rig, 36, KeyClass::Reset);
+        assert_eq!(
+            drag_hb(&mut rig),
+            (vec!["beep".into(), "release".into()], UNKNOWN)
+        );
+    }
+
+    #[test]
+    fn a_second_word_can_be_dragged_after_a_conversion_or_a_refusal() {
+        // "gh hbgh": "hb" first, then "gh " that now stands once.
+        let mut rig = prompt(GHOSTTY);
+        dragged(&mut rig);
+        program_copies(&rig, "hb", None);
+        assert_eq!(run_selection(&mut rig)[1], "type 4 риgh");
+        record(&rig);
+        dragged(&mut rig);
+        program_copies(&rig, "gh ", None);
+        assert_eq!(
+            run_selection(&mut rig),
+            ["LineEnd", "type 7 пр риgh", "select 2", "release"]
+        );
+        record(&rig);
+        // What is no longer there is refused with the sound.
+        dragged(&mut rig);
+        program_copies(&rig, "hb", None);
+        sound(&mut rig, "terminal_text_not_in_typed_command");
+        dragged(&mut rig);
+        program_copies(&rig, "пр", None);
+        assert_eq!(run_selection(&mut rig)[0], "LineEnd");
+    }
+
+    #[test]
+    fn a_plain_drag_on_the_terminals_own_selection_stays_one_after_a_conversion() {
+        let mut rig = prompt(GHOSTTY);
+        click(&mut rig);
+        selected(&rig, "hb");
+        assert_eq!(run_selection(&mut rig)[0], "type 4 риgh");
+        click(&mut rig);
+        selected(&rig, "ри");
+        assert_eq!(run_selection(&mut rig)[0], "type 4 hbgh");
     }
 }
