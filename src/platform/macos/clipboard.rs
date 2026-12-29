@@ -157,7 +157,43 @@ impl MacClipboard {
     }
 }
 
+/// Change count of the general clipboard; the content is not read.
+pub fn change_count() -> isize {
+    autoreleasepool(|_| NSPasteboard::generalPasteboard().changeCount())
+}
+
 impl Clipboard for MacClipboard {
+    fn change_count(&self) -> isize {
+        autoreleasepool(|_| self.pasteboard().changeCount())
+    }
+
+    fn read_text(&self) -> Copied {
+        let answer = |probe, miss| Copied {
+            probe,
+            from_empty_selection: None,
+            miss,
+        };
+        autoreleasepool(|_| {
+            let pasteboard = self.pasteboard();
+            // A secret is not even read.
+            if has_type(&pasteboard, &SECRET_TYPES) {
+                return answer(Probe::Empty, Some(CopyMiss::Concealed));
+            }
+            if has_type(&pasteboard, &[FILE_TYPE, REMOTE_TYPE]) || is_spreadsheet(&pasteboard) {
+                return answer(Probe::Empty, Some(CopyMiss::NotText));
+            }
+            // SAFETY: an AppKit constant.
+            let text = pasteboard.stringForType(unsafe { NSPasteboardTypeString });
+            match text {
+                Some(text) if text.length() == 0 => answer(Probe::Empty, None),
+                Some(text) if text.length() <= MAX_SELECTION_UNITS => {
+                    answer(Probe::Text(text.to_string()), None)
+                }
+                _ => answer(Probe::Unavailable, None),
+            }
+        })
+    }
+
     fn copy_selection(&self, injector: &dyn Injector) -> Copied {
         let answer = |probe| Copied {
             probe,
@@ -646,6 +682,37 @@ mod tests {
         // SAFETY: an AppKit constant.
         let kind = unsafe { NSPasteboardTypeString };
         board.stringForType(kind).map(|text| text.to_string())
+    }
+
+    #[test]
+    fn reading_gives_plain_text_only_and_changes_nothing() {
+        let fixture = Fixture::new();
+        let board = fixture.board();
+        put_text(&board, "ghbdtn");
+        let count = fixture.clipboard.change_count();
+        assert_eq!(
+            fixture.clipboard.read_text().probe,
+            Probe::Text("ghbdtn".into())
+        );
+        assert_eq!(fixture.clipboard.change_count(), count);
+        let kind = NSString::from_str;
+        put(
+            &board,
+            &vec![vec![
+                (
+                    kind("public.utf8-plain-text"),
+                    NSData::with_bytes(b"secret"),
+                ),
+                (kind(SECRET_TYPES[0]), NSData::with_bytes(b"")),
+            ]],
+        );
+        let secret = fixture.clipboard.read_text();
+        assert_eq!(
+            (secret.probe, secret.miss),
+            (Probe::Empty, Some(CopyMiss::Concealed))
+        );
+        fixture.fill();
+        assert_eq!(fixture.clipboard.read_text().miss, Some(CopyMiss::NotText));
     }
 
     #[test]

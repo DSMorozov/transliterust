@@ -34,6 +34,7 @@ names!(
         LastWord = "last_word",
         Selection = "selection",
         TurnBack = "turn_back",
+        DragClipboard = "drag_clipboard",
         RememberedWord = "remembered_word",
         RememberedSelection = "remembered_selection",
     }
@@ -68,6 +69,7 @@ names!(
         NotOnAllowList = "single_line_not_on_allow_list",
         Spreadsheet = "spreadsheet",
         NotSent = "shortcut_not_sent",
+        DragClipboard = "clipboard_after_drag",
     }
 );
 
@@ -119,6 +121,12 @@ names!(
         PasteNotTaken = "paste_not_taken",
         PasteCancelled = "paste_cancelled",
         TurnBackUnverified = "turn_back_not_verified",
+        ClipboardUnchanged = "drag_clipboard_not_changed",
+        ClipboardChangedAgain = "drag_clipboard_changed_again",
+        ClipboardConcealed = "drag_clipboard_concealed",
+        ClipboardNotText = "drag_clipboard_not_plain_text",
+        SeveralLines = "drag_selection_several_lines",
+        CursorKeys = "terminal_cursor_moved_by_keys",
         NoMemoryHere = "no_field_memory_in_this_application",
         MemoryEmpty = "field_memory_empty",
         FieldUnknown = "field_not_identified",

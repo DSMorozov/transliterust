@@ -27,7 +27,7 @@ use objc2_foundation::{
 };
 use transliterust::core::settings::Settings;
 use transliterust::core::types::{InputEvent, Status};
-use transliterust::platform::macos::clipboard::MacClipboard;
+use transliterust::platform::macos::clipboard::{self, MacClipboard};
 use transliterust::platform::macos::event_tap::{EventTap, TapHandle};
 use transliterust::platform::macos::focus::{FocusWatcher, frontmost_bundle_id};
 use transliterust::platform::macos::inject::MacInjector;
@@ -133,6 +133,7 @@ impl App {
                 self.shared.clone(),
                 self.jobs.clone(),
             );
+            engine.clipboard_count = Box::new(clipboard::change_count);
             engine.close_panel = Box::new(|| DispatchQueue::main().exec_async(close_panel));
             match EventTap::start(engine) {
                 Ok(started) => {

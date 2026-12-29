@@ -50,6 +50,8 @@ pub enum KeyClass {
     /// A shortcut that switches to another window or application: the line is over here, and
     /// may be taken up again in its field.
     Switch,
+    /// Cmd+C. It ends the line like `Reset`, except in a terminal, where it changes nothing.
+    Copy,
 }
 
 /// Input seen by the event tap. Times are in nanoseconds.
@@ -68,6 +70,10 @@ pub enum InputEvent {
         t_ns: u64,
     },
     MouseDown {
+        t_ns: u64,
+    },
+    /// The left button went up after it was dragged.
+    Dragged {
         t_ns: u64,
     },
     FocusChanged,
@@ -104,8 +110,10 @@ pub struct LineSnapshot {
     pub keys: Vec<KeyStroke>,
     /// Index in `keys` of the first key after the last boundary; 0 if there is none.
     pub boundary: usize,
-    /// Terminals only: after clicks the cursor may not be at the end of `keys`.
+    /// Terminals only: keys were typed after a click and may not be in the order of `keys`.
     pub cursor_unsure: bool,
+    /// Terminals only: cursor keys were used, so the typed text may not end the line.
+    pub moved_by_keys: bool,
 }
 
 /// Answer to "is there a selection?".
@@ -188,6 +196,8 @@ pub struct OutChar {
 pub enum Chord {
     Copy,
     Paste,
+    /// Ctrl+E.
+    LineEnd,
 }
 
 /// What to do on a trigger.

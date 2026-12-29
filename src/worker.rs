@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 
+use crate::core::drag;
 use crate::core::field_memory::FieldMemory;
 use crate::core::hotkey::DoubleTap;
 use crate::core::layout_map::{LayoutMap, LayoutPair};
@@ -86,6 +87,8 @@ pub struct Line {
     /// The field the line is typed in, if it was identified.
     field: Option<FieldId>,
     memory: FieldMemory<Remembered>,
+    /// The mouse was dragged in a terminal after the last typed key.
+    drag: Option<drag::Watch>,
 }
 
 /// What is kept for a field that was left.
@@ -121,6 +124,15 @@ impl Line {
             InputEvent::MouseDown { .. } => self.clicks = self.clicks.saturating_add(1),
             InputEvent::Key { .. } => self.clicks = 0,
             _ => {}
+        }
+        if matches!(
+            event,
+            InputEvent::Key { .. }
+                | InputEvent::MouseDown { .. }
+                | InputEvent::FocusChanged
+                | InputEvent::Interrupted
+        ) {
+            self.drag = None;
         }
         // Everything but the Shift of the trigger itself.
         if !matches!(event, InputEvent::LeftShift { .. }) {
@@ -252,6 +264,8 @@ pub enum Job {
     Identify(u64),
     /// The text of the focused field was edited: what is kept for it no longer holds.
     Forget,
+    /// The mouse was dragged in a terminal: watch for the copy of the program.
+    Watch,
     /// The application quits: put the clipboard back and say so.
     Settle(Sender<()>),
 }
@@ -266,6 +280,8 @@ pub struct Operation {
     pair: LayoutPair,
     current: LayoutId,
     task: Task,
+    /// See `Line::drag`; only with something typed.
+    dragged: bool,
     started: Instant,
     /// The record of this trigger, filled in as the operation goes.
     details: Cell<Details>,
@@ -324,6 +340,10 @@ pub struct Engine<L> {
     shared: Arc<Shared>,
     jobs: Sender<Job>,
     double_tap: DoubleTap,
+    /// Change count of the clipboard when a button last went down in a terminal.
+    count_at_down: isize,
+    /// Reads the change count of the clipboard. Must not wait.
+    pub clipboard_count: Box<dyn Fn() -> isize + Send>,
     /// Asks the main thread to close the settings panel. Must not wait.
     pub close_panel: Box<dyn Fn() + Send>,
 }
@@ -341,6 +361,8 @@ impl<L: LayoutProvider> Engine<L> {
             shared,
             jobs,
             double_tap: DoubleTap::default(),
+            count_at_down: 0,
+            clipboard_count: Box::new(|| 0),
             close_panel: Box::new(|| {}),
         }
     }
@@ -376,11 +398,33 @@ impl<L: LayoutProvider> Engine<L> {
             _ => event,
         };
         let mut line = self.shared.line();
-        line.apply(seen, front.kind);
-        if settings.enabled
-            && !settings.excluded_apps.contains(&front.id)
-            && app_kind::keeps_memory(&front.id)
+        let active = settings.enabled && !settings.excluded_apps.contains(&front.id);
+        // Cmd+C in a terminal leaves the line, the drag and what can be turned back as they are.
+        if let InputEvent::Key {
+            class: KeyClass::Copy,
+            ..
+        } = seen
+            && front.kind == AppKind::Terminal
         {
+            line.acts += 1;
+            if let Some(watch) = line.drag.as_mut() {
+                watch.expect_again((self.clipboard_count)(), Instant::now());
+                let _ = self.jobs.send(Job::Watch);
+            }
+        } else {
+            line.apply(seen, front.kind);
+        }
+        if active && front.kind == AppKind::Terminal {
+            match event {
+                InputEvent::MouseDown { .. } => self.count_at_down = (self.clipboard_count)(),
+                InputEvent::Dragged { .. } => {
+                    line.drag = Some(drag::Watch::new(self.count_at_down, Instant::now()));
+                    let _ = self.jobs.send(Job::Watch);
+                }
+                _ => {}
+            }
+        }
+        if active && app_kind::keeps_memory(&front.id) {
             self.follow(seen, &line);
         }
         if !fired {
@@ -445,7 +489,9 @@ impl<L: LayoutProvider> Engine<L> {
             Task::LastWord
         };
         self.shared.busy.store(true, Ordering::Release);
+        let dragged = line.drag.is_some() && !snapshot.keys.is_empty();
         let job = Job::Operation(Box::new(Operation {
+            dragged,
             line: snapshot,
             events: line.events,
             app: front.kind,
@@ -472,7 +518,9 @@ impl<L: LayoutProvider> Engine<L> {
         let job = match class {
             KeyClass::Character if line.typed.starts_word() => Job::Identify(line.serial),
             // An edit, or erasing what was typed before the field was left.
-            KeyClass::Reset | KeyClass::Unseen if !line.memory.is_empty() => Job::Forget,
+            KeyClass::Reset | KeyClass::Unseen | KeyClass::Copy if !line.memory.is_empty() => {
+                Job::Forget
+            }
             KeyClass::Backspace if line.typed.is_empty() && !line.memory.is_empty() => Job::Forget,
             _ => return,
         };
@@ -545,7 +593,7 @@ fn in_order(jobs: impl Iterator<Item = Job>) -> VecDeque<Job> {
     let (mut forget, mut identify) = (false, None);
     for job in jobs {
         match job {
-            Job::Operation(_) | Job::Settle(_) => ordered.push_back(job),
+            Job::Operation(_) | Job::Settle(_) | Job::Watch => ordered.push_back(job),
             Job::Identify(_) => identify = Some(job),
             Job::Forget => forget = true,
         }
@@ -643,7 +691,21 @@ where
         })
     }
 
+    /// Notes the count of the clipboard after a drag; true while a copy is expected.
+    fn watch_drag(&self) -> bool {
+        if self.shared.line().drag.is_none() {
+            return false;
+        }
+        // Read before the lock is taken: the tap thread waits for it.
+        let count = self.clipboard.change_count();
+        let mut line = self.shared.line();
+        line.drag
+            .as_mut()
+            .is_some_and(|watch| watch.observe(count, Instant::now()))
+    }
+
     fn follow_up(&self) -> bool {
+        let watching = self.watch_drag();
         self.end_stale_wait();
         let acts = self.shared.line().acts;
         let acted = acts != self.shared.clipboard_acts.load(Ordering::Acquire);
@@ -651,7 +713,7 @@ where
         if !pending {
             *self.shared.awaited() = None;
         }
-        pending
+        pending || watching
     }
 
     /// Takes our text off the clipboard once it could arrive somewhere else.
@@ -678,6 +740,8 @@ where
             Job::Operation(job) => self.operate(&job),
             Job::Identify(serial) => self.identify(serial),
             Job::Forget => self.forget_field(),
+            // The follow-up does the watching.
+            Job::Watch => {}
             Job::Settle(done) => {
                 self.follow_up();
                 self.clipboard.end_paste_wait();
@@ -794,7 +858,15 @@ where
             Probe::Text(text) => text,
             // Too long, not text, possibly only the current line, or the clipboard may not be
             // used.
-            Probe::Unavailable => return self.refuse(job, Rule::Unreadable),
+            Probe::Unavailable => {
+                let rule = job.details.get().rule;
+                let rule = if rule == Rule::None {
+                    Rule::Unreadable
+                } else {
+                    rule
+                };
+                return self.refuse(job, rule);
+            }
             Probe::Empty => {
                 job.left(Rule::NoSelection);
                 return self.recall(job);
@@ -811,9 +883,18 @@ where
         if job.app == AppKind::Terminal {
             let matches = planner::occurrences(&job.line, &selected, &job.pair);
             job.note(|d| d.matches = matches);
-            let Some(rule) = planner::terminal_replaces(&job.app_id) else {
+            let Some(mut rule) = planner::terminal_replaces(&job.app_id) else {
                 return self.refuse(job, Rule::NoTerminalRule);
             };
+            let from_drag = job.details.get().read == Read::DragClipboard;
+            // The program that owns the selection also takes the clicks.
+            rule.clicks_move_cursor |= from_drag;
+            // After a double click, or a click and a drag, the cursor may be anywhere in the
+            // line; where the program owns the selection it is never known.
+            let to_end = from_drag || (rule.clicks_move_cursor && job.details.get().clicks > 1);
+            if to_end && job.line.moved_by_keys {
+                return self.refuse(job, Rule::CursorKeys);
+            }
             let tail =
                 planner::terminal_tail(&job.line, &selected, &converted.text, &job.pair, rule);
             let Some((old, new)) = tail else {
@@ -831,7 +912,7 @@ where
                 };
                 return self.refuse(job, why);
             };
-            if rule.screen_checked {
+            if rule.screen_checked && !from_drag {
                 let at = self
                     .screen
                     .around_cursor(TERMINAL_SCREEN_UNITS, SCREEN_LIMIT);
@@ -846,6 +927,9 @@ where
                 return self.refuse(job, Rule::Uncountable);
             };
             if !self.may_go_on(job) {
+                return job.left(Rule::Changed);
+            }
+            if to_end && !self.injector.chord(drag::LINE_END) {
                 return job.left(Rule::Changed);
             }
             self.injector
@@ -886,6 +970,21 @@ where
         job.note(|d| d.ax = ax);
         let found = |read| job.note(|d| d.read = read);
         match answer {
+            // The terminal has no selection, but the mouse was dragged: the program in it
+            // may own the selection and have copied it.
+            Probe::Empty | Probe::Unavailable | Probe::NotAsked if job.dragged => {
+                job.note(|d| d.path = Path::DragClipboard);
+                return match self.dragged_text(job) {
+                    Ok(text) => {
+                        found(Read::DragClipboard);
+                        Probe::Text(text)
+                    }
+                    Err(rule) => {
+                        job.left(rule);
+                        Probe::Unavailable
+                    }
+                };
+            }
             // In the VS Code family only the copy tells where the selection is.
             Probe::Text(text) if !vscode => {
                 found(Read::Accessibility);
@@ -951,6 +1050,41 @@ where
             (Probe::Unavailable, _) => Read::CopyUnusable,
         });
         probe
+    }
+
+    /// The clipboard text, only if it was copied right after the drag, is plain, is one line
+    /// and stands exactly once in the typed line. It is never logged.
+    fn dragged_text(&self, job: &Operation) -> Result<String, Rule> {
+        self.watch_drag();
+        let Some(watch) = self.shared.line().drag else {
+            return Err(Rule::Changed);
+        };
+        let check = || {
+            watch
+                .check(self.clipboard.change_count())
+                .map_err(|stale| match stale {
+                    drag::Stale::Unchanged => Rule::ClipboardUnchanged,
+                    drag::Stale::ChangedAgain => Rule::ClipboardChangedAgain,
+                })
+        };
+        check()?;
+        let copied = self.clipboard.read_text();
+        check()?;
+        let text = match (copied.probe, copied.miss) {
+            (_, Some(CopyMiss::Concealed)) => return Err(Rule::ClipboardConcealed),
+            (Probe::Text(text), None) => text,
+            _ => return Err(Rule::ClipboardNotText),
+        };
+        if text.contains(['\n', '\r', '\u{2028}', '\u{2029}']) {
+            return Err(Rule::SeveralLines);
+        }
+        let matches = planner::occurrences(&job.line, &text, &job.pair);
+        job.note(|d| d.matches = matches);
+        match matches {
+            0 => Err(Rule::NotInCommand),
+            1 => Ok(text),
+            _ => Err(Rule::FoundTwice),
+        }
     }
 
     fn turn_back(&self, job: &Operation, last: &Replaced) {
@@ -1162,6 +1296,7 @@ where
             let mut line = self.shared.line();
             let unchanged = line.events == job.events;
             line.typed.lose();
+            line.drag = None;
             // A click during the operation: the cursor may be anywhere.
             line.replaced = unchanged.then_some((job.events, replaced));
             if unchanged {
@@ -1204,7 +1339,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicU32;
+    use std::sync::atomic::{AtomicIsize, AtomicU32};
     use std::sync::mpsc::{self, Receiver};
 
     use super::*;
@@ -1334,6 +1469,9 @@ mod tests {
         /// Something is still awaited; what `follow_up` was told last.
         waiting: AtomicBool,
         acted: AtomicBool,
+        /// The change count, and what `read_text` finds.
+        count: Arc<AtomicIsize>,
+        text: Mutex<Copied>,
     }
 
     impl Board {
@@ -1345,6 +1483,14 @@ mod tests {
     }
 
     impl Clipboard for Board {
+        fn change_count(&self) -> isize {
+            self.count.load(Ordering::Acquire)
+        }
+
+        fn read_text(&self) -> Copied {
+            self.text.lock().unwrap().clone()
+        }
+
         fn end_paste_wait(&self) {
             if self.waiting.swap(false, Ordering::AcqRel) {
                 note(&self.log, "clipboard back");
@@ -1421,8 +1567,12 @@ mod tests {
                 ..Shared::default()
             });
             let (sender, jobs) = mpsc::channel();
+            let count = Arc::<AtomicIsize>::default();
+            let mut engine = Engine::new(layouts.clone(), secure, shared.clone(), sender);
+            let seen = count.clone();
+            engine.clipboard_count = Box::new(move || seen.load(Ordering::Acquire));
             Self {
-                engine: Engine::new(layouts.clone(), secure, shared.clone(), sender),
+                engine,
                 worker: Worker {
                     layouts,
                     injector: Typist {
@@ -1446,6 +1596,12 @@ mod tests {
                         slow: Mutex::default(),
                         waiting: AtomicBool::new(false),
                         acted: AtomicBool::new(false),
+                        count,
+                        text: Mutex::new(Copied {
+                            probe: Probe::Empty,
+                            from_empty_selection: None,
+                            miss: None,
+                        }),
                     },
                     alert: Beeps(log.clone()),
                     keys: Keys {
@@ -1894,10 +2050,13 @@ mod tests {
         click(&mut rig);
         selected(&rig, "hh");
         assert_eq!(run_selection(&mut rig), ["beep", "release"]);
-        // Two clicks: the cursor may have moved.
+        // Two clicks: the cursor may have moved, so it is sent to the end of the line first.
         click(&mut rig);
         selected(&rig, "g");
-        assert_eq!(run_selection(&mut rig), ["beep", "release"]);
+        assert_eq!(
+            run_selection(&mut rig),
+            ["LineEnd", "type 1 п", "select 2", "release"]
+        );
         // Terminal.app without a selected range to check the screen by: the sound.
         front(&rig, "com.apple.Terminal");
         rig.shared().forget();
@@ -2251,6 +2410,7 @@ mod tests {
                 Job::Identify(serial) => format!("identify {serial}"),
                 Job::Operation(_) => "operation".into(),
                 Job::Settle(_) => "settle".into(),
+                Job::Watch => "watch".into(),
             })
             .collect();
         assert_eq!(order, ["forget", "operation", "identify 2"]);
@@ -2579,10 +2739,7 @@ mod tests {
             run(terminal_selection(2, "gh", " hb")),
             ("converted", "-", 1)
         );
-        for (id, clicks, rule) in [
-            (GHOSTTY, 2, "terminal_clicks_before_the_drag"),
-            ("com.googlecode.iterm2", 1, "terminal_not_supported"),
-        ] {
+        for (id, clicks, rule) in [("com.googlecode.iterm2", 1, "terminal_not_supported")] {
             let mut rig = terminal_selection(0, "gh", " hb");
             rig.shared().forget();
             front(&rig, id);
@@ -2632,5 +2789,213 @@ mod tests {
         assert!(rig.trigger());
         rig.work();
         assert_eq!(record(&rig).1[3], "operation_failed");
+    }
+
+    fn dragged(rig: &mut Rig) {
+        click(rig);
+        rig.engine.handle(&InputEvent::Dragged { t_ns: 0 }, false);
+    }
+
+    /// The program in the terminal copies `text`.
+    fn program_copies(rig: &Rig, text: &str, miss: Option<CopyMiss>) {
+        rig.worker.clipboard.count.fetch_add(1, Ordering::AcqRel);
+        *rig.worker.clipboard.text.lock().unwrap() = Copied {
+            probe: if miss.is_some() {
+                Probe::Empty
+            } else {
+                Probe::Text(text.into())
+            },
+            from_empty_selection: None,
+            miss,
+        };
+    }
+
+    /// Seven keys, "gh hbgh", typed in `id`.
+    fn prompt(id: &str) -> Rig {
+        let mut rig = Rig::new();
+        front(&rig, id);
+        rig.typed(&[5, 4, SPACE, 4, 11, 5, 4]);
+        rig
+    }
+
+    fn key_event(rig: &mut Rig, code: u16, class: KeyClass) {
+        let stroke = KeyStroke {
+            code,
+            mods: Mods::default(),
+            layout: EN,
+        };
+        rig.engine.handle(
+            &InputEvent::Key {
+                stroke,
+                class,
+                t_ns: 0,
+            },
+            false,
+        );
+    }
+
+    const REPLACED: [&str; 4] = ["LineEnd", "type 4 риgh", "select 2", "release"];
+
+    #[test]
+    fn a_selection_the_program_copied_is_replaced_from_the_end_and_turned_back() {
+        // Ghostty, and Terminal.app where its own selection is not reported.
+        for id in [GHOSTTY, TERMINAL] {
+            let mut rig = prompt(id);
+            dragged(&mut rig);
+            program_copies(&rig, "hb", None);
+            assert_eq!(
+                run_selection(&mut rig),
+                ["LineEnd", "type 4 риgh", "select 2", "release"]
+            );
+            let (record, names) = record(&rig);
+            assert_eq!(
+                names,
+                ["drag_clipboard", "clipboard_after_drag", "converted", "-"]
+            );
+            assert_eq!(
+                (
+                    record.details.typed,
+                    record.details.selected,
+                    record.details.matches
+                ),
+                (7, 2, 1)
+            );
+            assert_eq!(
+                run_selection(&mut rig),
+                ["type 4 hbgh", "select 1", "release"]
+            );
+        }
+    }
+
+    #[test]
+    fn clipboard_text_that_does_not_pass_gives_the_sound() {
+        let refused = |rig: &mut Rig, rule: &str| {
+            assert_eq!(run_selection(rig), ["beep", "release"], "{rule}");
+            let (record, names) = record(rig);
+            assert_eq!(names, ["drag_clipboard", "not_read", "refused", rule]);
+            assert!(!record.to_string().contains("hb"));
+        };
+        for (text, miss, rule) in [
+            ("gh", None, "terminal_text_found_more_than_once"),
+            ("bb", None, "terminal_text_not_in_typed_command"),
+            ("hb\n", None, "drag_selection_several_lines"),
+            ("hb\ngh", None, "drag_selection_several_lines"),
+            ("hb", Some(CopyMiss::Concealed), "drag_clipboard_concealed"),
+            (
+                "hb",
+                Some(CopyMiss::NotText),
+                "drag_clipboard_not_plain_text",
+            ),
+        ] {
+            let mut rig = prompt(GHOSTTY);
+            dragged(&mut rig);
+            program_copies(&rig, text, miss);
+            refused(&mut rig, rule);
+        }
+        // Nothing copied, or copied before the drag only.
+        let mut rig = prompt(GHOSTTY);
+        program_copies(&rig, "hb", None);
+        dragged(&mut rig);
+        refused(&mut rig, "drag_clipboard_not_changed");
+        // Something else was put there later.
+        let mut rig = prompt(GHOSTTY);
+        dragged(&mut rig);
+        program_copies(&rig, "hb", None);
+        assert!(rig.worker.follow_up());
+        thread::sleep(drag::COPY_WINDOW + Duration::from_millis(20));
+        program_copies(&rig, "hb", None);
+        refused(&mut rig, "drag_clipboard_changed_again");
+    }
+
+    #[test]
+    fn copying_again_by_hand_keeps_the_drag() {
+        let mut rig = prompt(GHOSTTY);
+        dragged(&mut rig);
+        program_copies(&rig, "hb", None);
+        assert!(rig.worker.follow_up());
+        thread::sleep(drag::COPY_WINDOW + Duration::from_millis(20));
+        key_event(&mut rig, 8, KeyClass::Copy);
+        program_copies(&rig, "hb", None);
+        assert_eq!(
+            run_selection(&mut rig),
+            ["LineEnd", "type 4 риgh", "select 2", "release"]
+        );
+    }
+
+    #[test]
+    fn without_a_drag_or_with_nothing_typed_the_clipboard_is_not_used() {
+        // A click only.
+        let mut rig = prompt(GHOSTTY);
+        click(&mut rig);
+        program_copies(&rig, "hb", None);
+        assert_eq!(run_selection(&mut rig), ["release"]);
+        assert_eq!(record(&rig).1[1], "trusted_empty");
+        // A key after the drag.
+        let mut rig = prompt(GHOSTTY);
+        dragged(&mut rig);
+        program_copies(&rig, "hb", None);
+        rig.typed(&[5]);
+        assert!(rig.trigger());
+        assert!(!rig.work().contains(&"LineEnd".to_owned()));
+        assert_eq!(record(&rig).1[0], "last_word");
+        // A drag in the output with nothing typed stays silent.
+        let mut rig = Rig::new();
+        front(&rig, GHOSTTY);
+        dragged(&mut rig);
+        program_copies(&rig, "hb", None);
+        assert_eq!(run_selection(&mut rig), ["release"]);
+    }
+
+    #[test]
+    fn a_line_end_is_sent_only_where_the_cursor_is_unsure() {
+        // Terminal.app's own selection, dragged: as before.
+        let mut rig = prompt(TERMINAL);
+        dragged(&mut rig);
+        selected(&rig, "hb");
+        screen_after(&rig, "gh");
+        assert_eq!(
+            run_selection(&mut rig),
+            ["type 4 риgh", "select 2", "release"]
+        );
+        // Ghostty's own selection: not after a plain drag, but after a double click.
+        for (clicks, expected) in [(1, &REPLACED[1..]), (2, &REPLACED[..])] {
+            let mut rig = prompt(GHOSTTY);
+            for _ in 0..clicks {
+                click(&mut rig);
+            }
+            selected(&rig, "hb");
+            let done = run_selection(&mut rig);
+            assert_eq!(done.len(), expected.len(), "{done:?}");
+            assert_eq!(done[0] == "LineEnd", clicks == 2);
+        }
+    }
+
+    #[test]
+    fn an_unsure_line_is_not_erased_from_its_end() {
+        // Cursor keys before the typing: the text may stand in the middle of the line.
+        let mut rig = prompt(GHOSTTY);
+        key_event(&mut rig, 123, KeyClass::Unseen);
+        rig.typed(&[SPACE, 4, 11]);
+        dragged(&mut rig);
+        program_copies(&rig, "hb", None);
+        assert_eq!(run_selection(&mut rig), ["beep", "release"]);
+        assert_eq!(record(&rig).1[3], "terminal_cursor_moved_by_keys");
+        // Enter starts a new command line.
+        key_event(&mut rig, 36, KeyClass::Reset);
+        rig.typed(&[4, 11]);
+        dragged(&mut rig);
+        program_copies(&rig, "hb", None);
+        assert_eq!(
+            run_selection(&mut rig),
+            ["LineEnd", "type 2 ри", "select 2", "release"]
+        );
+        // Typed after a click: the keys may be out of order.
+        let mut rig = prompt(TERMINAL);
+        click(&mut rig);
+        rig.typed(&[5]);
+        dragged(&mut rig);
+        program_copies(&rig, "hb", None);
+        assert_eq!(run_selection(&mut rig), ["beep", "release"]);
+        assert_eq!(record(&rig).1[3], "terminal_clicks_before_the_drag");
     }
 }

@@ -27,6 +27,7 @@ pub const REPLAY_TEXT_MARK: i64 = 0x5452_5304;
 const BACKSPACE_CODE: u16 = 51;
 const C_CODE: u16 = 8;
 const V_CODE: u16 = 9;
+const E_CODE: u16 = 14;
 
 /// One event of our own: a key going down or up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,11 +59,12 @@ fn type_over_posts(erase: usize, out: &[OutChar]) -> Vec<Post> {
 }
 
 fn chord_posts(chord: Chord) -> [Post; 2] {
-    let code = match chord {
-        Chord::Copy => C_CODE,
-        Chord::Paste => V_CODE,
+    let (code, flags) = match chord {
+        Chord::Copy => (C_CODE, CGEventFlags::MaskCommand),
+        Chord::Paste => (V_CODE, CGEventFlags::MaskCommand),
+        Chord::LineEnd => (E_CODE, CGEventFlags::MaskControl),
     };
-    press(code, None, CGEventFlags::MaskCommand)
+    press(code, None, flags)
 }
 
 fn event_source() -> Option<CFRetained<CGEventSource>> {
@@ -274,6 +276,11 @@ mod tests {
             );
             assert!(posts.iter().all(|p| p.flags == CGEventFlags::MaskCommand));
         }
+        let end = chord_posts(Chord::LineEnd);
+        assert!(
+            end.iter()
+                .all(|p| p.code == 14 && p.flags == CGEventFlags::MaskControl)
+        );
     }
 
     #[test]

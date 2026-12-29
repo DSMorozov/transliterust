@@ -1,6 +1,7 @@
 //! Platform independent logic. No system imports here.
 
 pub mod convert;
+pub mod drag;
 pub mod field_memory;
 pub mod hotkey;
 pub mod layout_map;

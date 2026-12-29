@@ -25,6 +25,7 @@ use objc2_core_graphics::{
     CGEventTapPlacement, CGEventTapProxy, CGEventType,
 };
 
+use crate::core::drag::Tracker;
 use crate::core::types::{InputEvent, KeyClass, KeyStroke, LayoutId, Mods, SPACE_CODE};
 use crate::platform::macos::inject::{
     OWN_MARK, REPLAY_MARK, REPLAY_TEXT_MARK, Text, UserKey, post_replay,
@@ -42,6 +43,7 @@ const PERMISSION_PERIOD: Duration = Duration::from_millis(500);
 const HEALTH_PERIOD: Duration = Duration::from_secs(5);
 
 const LEFT_SHIFT_CODE: u16 = 56;
+const COPY_CODE: u16 = 8;
 const BACKSPACE_CODE: u16 = 51;
 /// Highest key code of the keys that type characters (the layout tables end there).
 const LAST_CHARACTER_CODE: u16 = 94;
@@ -439,6 +441,8 @@ struct Context {
     shared: Arc<Shared>,
     keyboard: OnceLock<CFRetained<CFMachPort>>,
     mouse: OnceLock<CFRetained<CFMachPort>>,
+    /// The left button, to tell a drag from a click.
+    drag: Mutex<Tracker>,
 }
 
 impl Context {
@@ -500,7 +504,24 @@ impl Context {
     fn on_mouse(&self, kind: CGEventType, event: &CGEvent) {
         if is_disabled_notice(kind) {
             self.recover();
+            return;
+        }
+        let at = CGEvent::location(Some(event));
+        let mut drag = self.drag.lock().unwrap_or_else(PoisonError::into_inner);
+        if kind == CGEventType::LeftMouseDragged {
+            drag.move_to(at.x, at.y);
+        } else if kind == CGEventType::LeftMouseUp {
+            if drag.release() {
+                drop(drag);
+                self.shared.notify(InputEvent::Dragged {
+                    t_ns: CGEvent::timestamp(Some(event)),
+                });
+            }
         } else {
+            if kind == CGEventType::LeftMouseDown {
+                drag.press(at.x, at.y);
+            }
+            drop(drag);
             self.shared.notify(mouse_event(
                 CGEvent::flags(Some(event)),
                 CGEvent::timestamp(Some(event)),
@@ -584,7 +605,7 @@ unsafe extern "C-unwind" fn mouse_callback(
     event.as_ptr()
 }
 
-fn mask(kinds: [CGEventType; 3]) -> u64 {
+fn mask<const N: usize>(kinds: [CGEventType; N]) -> u64 {
     kinds.iter().fold(0, |mask, kind| mask | 1 << kind.0)
 }
 
@@ -619,6 +640,7 @@ fn run(shared: Arc<Shared>, ready: &mpsc::Sender<Result<RunLoop, TapError>>) {
         shared,
         keyboard: OnceLock::new(),
         mouse: OnceLock::new(),
+        drag: Mutex::default(),
     };
     let remove = |context: &Context| {
         context.enable(false);
@@ -640,6 +662,8 @@ fn run(shared: Arc<Shared>, ready: &mpsc::Sender<Result<RunLoop, TapError>>) {
             CGEventType::LeftMouseDown,
             CGEventType::RightMouseDown,
             CGEventType::OtherMouseDown,
+            CGEventType::LeftMouseDragged,
+            CGEventType::LeftMouseUp,
         ]);
         // The mouse tap comes first: if the second one fails, keys were never held up.
         let mouse = add_tap(
@@ -794,6 +818,13 @@ fn classify(key: &UserKey, text: &[u16], expected: Option<char>, replayed: bool)
         }
         let moves = has(key, CGEventFlags::MaskControl) && CONTROL_CURSOR_CODES.contains(&key.code);
         let edits = has(key, CGEventFlags::MaskCommand) && EDIT_CODES.contains(&key.code);
+        let copies = has(key, CGEventFlags::MaskCommand)
+            && !has(key, CGEventFlags::MaskControl)
+            && !has(key, CGEventFlags::MaskAlternate)
+            && key.code == COPY_CODE;
+        if copies {
+            return KeyClass::Copy;
+        }
         return if moves || edits {
             KeyClass::Unseen
         } else {
@@ -1042,6 +1073,11 @@ mod tests {
             KeyClass::Reset
         );
         assert_eq!(class(17, CGEventFlags::MaskCommand, "t"), KeyClass::Reset);
+        assert_eq!(class(8, CGEventFlags::MaskCommand, "c"), KeyClass::Copy);
+        assert_eq!(
+            class(8, CGEventFlags::MaskControl, "\u{3}"),
+            KeyClass::Reset
+        );
         for code in SWITCH_CODES {
             assert_eq!(class(code, CGEventFlags::MaskCommand, ""), KeyClass::Switch);
         }

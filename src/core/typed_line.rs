@@ -9,6 +9,13 @@ use crate::core::types::{
     AppKind, EditState, InputEvent, KeyClass, KeyStroke, LineSnapshot, SPACE_CODE,
 };
 
+/// Arrows, Home, End and the like; with Control: A, B, E, F, H, N, P.
+const MOVING_CODES: [u16; 16] = [
+    115, 116, 117, 119, 121, 123, 124, 125, 126, 0, 11, 14, 3, 4, 45, 35,
+];
+/// Enter, Enter of the keypad, and C (Ctrl+C): a new command line starts.
+const NEW_LINE_CODES: [u16; 3] = [36, 76, 8];
+
 /// Most keys remembered; the oldest are dropped first.
 pub const CAPACITY: usize = 256;
 
@@ -22,6 +29,8 @@ pub struct TypedLine {
     mid_word: bool,
     /// See `LineSnapshot::cursor_unsure`.
     cursor_unsure: bool,
+    /// See `LineSnapshot::moved_by_keys`; kept until a new command line starts.
+    moved_by_keys: bool,
 }
 
 impl TypedLine {
@@ -47,22 +56,31 @@ impl TypedLine {
                     self.trim();
                 }
                 KeyClass::Backspace => self.backspace(),
-                KeyClass::Reset | KeyClass::Switch => self.restart(),
-                KeyClass::Unseen => self.lose(),
+                KeyClass::Copy if app == AppKind::Terminal => {}
+                KeyClass::Reset | KeyClass::Switch | KeyClass::Copy => {
+                    if class == KeyClass::Reset && NEW_LINE_CODES.contains(&stroke.code) {
+                        self.moved_by_keys = false;
+                    }
+                    self.restart();
+                }
+                KeyClass::Unseen => {
+                    self.moved_by_keys |=
+                        app == AppKind::Terminal && MOVING_CODES.contains(&stroke.code);
+                    self.lose();
+                }
             },
             // A terminal click usually leaves the cursor in place: the keys are kept to
             // locate a selection, but they are no longer part of the last word.
             InputEvent::MouseDown { .. } if app == AppKind::Terminal => {
-                // A second click: a plain click may have moved the cursor before a selection
-                // was made, or this is a double click.
-                self.cursor_unsure |= self.state == EditState::Suspect && !self.keys.is_empty();
                 self.boundary = self.keys.len();
                 self.state = EditState::Suspect;
             }
             InputEvent::MouseDown { .. } | InputEvent::FocusChanged | InputEvent::Interrupted => {
                 self.restart();
             }
-            InputEvent::LeftShift { .. } | InputEvent::OtherModifier { .. } => {}
+            InputEvent::LeftShift { .. }
+            | InputEvent::OtherModifier { .. }
+            | InputEvent::Dragged { .. } => {}
         }
     }
 
@@ -73,6 +91,7 @@ impl TypedLine {
             keys: self.keys.clone(),
             boundary: self.boundary,
             cursor_unsure: self.cursor_unsure,
+            moved_by_keys: self.moved_by_keys,
         }
     }
 
@@ -435,14 +454,30 @@ mod tests {
     }
 
     #[test]
-    fn clicks_in_a_terminal_make_the_cursor_position_unsure() {
+    fn cmd_c_changes_nothing_in_a_terminal_only() {
+        for (app, kept) in [(AppKind::Terminal, 2), (AppKind::Ordinary, 0)] {
+            let mut line = TypedLine::default();
+            feed(&mut line, app, &[1, 2]);
+            let copy = InputEvent::Key {
+                stroke: stroke(8),
+                class: KeyClass::Copy,
+                t_ns: 0,
+            };
+            line.on_event(&copy, app);
+            assert_eq!(line.snapshot().keys.len(), kept);
+        }
+    }
+
+    #[test]
+    fn only_typing_after_a_click_in_a_terminal_leaves_the_keys_unsure() {
         let app = AppKind::Terminal;
         let mut line = TypedLine::default();
         feed(&mut line, app, &[1, 2]);
         line.on_event(&CLICK, app);
         assert!(!line.snapshot().cursor_unsure, "one drag");
         line.on_event(&CLICK, app);
-        assert!(line.snapshot().cursor_unsure, "double click or two clicks");
+        // The line end is sent first in that case, so the keys can still be used.
+        assert!(!line.snapshot().cursor_unsure, "double click or two clicks");
 
         let mut line = TypedLine::default();
         feed(&mut line, app, &[1]);

@@ -69,6 +69,21 @@ pub trait Clipboard {
     fn copy_selection(&self, injector: &dyn Injector) -> Copied;
     fn paste(&self, text: &str, injector: &dyn Injector) -> Pasted;
 
+    /// Rises with every change of the clipboard.
+    fn change_count(&self) -> isize {
+        0
+    }
+
+    /// The text on the clipboard, without sending a shortcut. `Empty` with a `miss` if it is
+    /// not to be used.
+    fn read_text(&self) -> Copied {
+        Copied {
+            probe: Probe::Unavailable,
+            from_empty_selection: None,
+            miss: None,
+        }
+    }
+
     /// Stops waiting for a late paste and puts the user's clipboard back.
     fn end_paste_wait(&self) {}
 
