@@ -36,7 +36,7 @@ use crate::core::settings::Settings;
 use crate::core::typed_line::TypedLine;
 use crate::core::types::{
     AppKind, AtCursor, Chord, CopyMiss, EditState, FieldId, InputEvent, KeyClass, KeyStroke,
-    LayoutId, LineSnapshot, OutChar, Pasted, Plan, Probe,
+    LayoutId, LineSnapshot, OutChar, Pasted, Plan, Probe, SourceKeys,
 };
 use crate::platform::macos::app_kind;
 use crate::platform::{Alert, Clipboard, Injector, LayoutProvider, ScreenReader, SelectionReader};
@@ -106,6 +106,8 @@ pub struct Line {
     home: Option<FieldId>,
     /// When a key, a paste by mouse or our own typing may last have changed the text.
     changed: Option<Instant>,
+    /// The last key of the line was typed in a terminal.
+    in_terminal: bool,
 }
 
 /// What is kept for a field that was left.
@@ -113,6 +115,8 @@ pub struct Line {
 enum Remembered {
     Word(LineSnapshot),
     Replaced(Replaced),
+    /// The keys of a terminal line, to be proven by the screen.
+    Terminal(Vec<KeyStroke>),
 }
 
 /// Text that was put in place of other text, the unit a second trigger turns back.
@@ -132,7 +136,12 @@ impl Line {
             | InputEvent::Key {
                 class: KeyClass::Switch,
                 ..
-            } => self.park(),
+            } => {
+                self.park();
+                if !matches!(event, InputEvent::MouseDown { .. }) {
+                    self.park_terminal();
+                }
+            }
             // Keys were possibly missed, or must not be kept.
             InputEvent::Interrupted => self.memory.clear(),
             _ => {}
@@ -202,6 +211,25 @@ impl Line {
         }
     }
 
+    /// Keeps the keys of a terminal line under its element while another application or
+    /// window is in front.
+    fn park_terminal(&mut self) {
+        // Once: the notice of the change follows the keys that asked for it.
+        if !std::mem::take(&mut self.in_terminal) {
+            return;
+        }
+        let Some(home) = self.home else {
+            return;
+        };
+        let keys = self.typed.snapshot().keys;
+        if keys.is_empty() {
+            self.memory.remove(home);
+        } else {
+            self.memory
+                .put(home, Remembered::Terminal(keys), Instant::now());
+        }
+    }
+
     /// Drops the current line only, not what is kept for other fields.
     fn drop_current(&mut self) {
         self.events += 1;
@@ -241,6 +269,8 @@ pub struct Shared {
     /// Our text is on the clipboard, waiting for a paste that was not taken in time.
     awaited: Mutex<Option<Awaited>>,
     line: Mutex<Line>,
+    /// See `set_source_keys`.
+    source_keys: Mutex<SourceKeys>,
 }
 
 /// Where and when a paste was sent that the application has not taken.
@@ -287,6 +317,26 @@ impl Shared {
         self.line().memory.expire(Instant::now());
     }
 
+    /// Which shortcuts change the input source; told by the main thread, none until then.
+    pub fn set_source_keys(&self, keys: SourceKeys) {
+        *self
+            .source_keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = keys;
+    }
+
+    fn takes_source_key(&self, stroke: &KeyStroke) -> bool {
+        let keys = *self
+            .source_keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if stroke.mods.option {
+            keys.control_option_space
+        } else {
+            keys.control_space
+        }
+    }
+
     /// Drops the remembered line and everything kept for other fields.
     pub fn forget(&self) {
         self.line()
@@ -306,6 +356,9 @@ pub enum Job {
     Press(u64),
     /// A word was started in a terminal: note where.
     Home(u64),
+    /// A drag in a terminal with nothing remembered: take up what was typed in this element
+    /// before another application was in front. The number is that of the line.
+    TakeUp(u64),
     /// Cmd+C while the copy of a drag is remembered.
     CopyAgain,
     /// The mouse was dragged in a terminal: watch for the copy of the program.
@@ -435,6 +488,16 @@ impl<L: LayoutProvider> Engine<L> {
             InputEvent::Key { stroke, .. } if !self.layouts.in_pair(stroke.layout) => {
                 &InputEvent::Interrupted
             }
+            // Where the system does not take the shortcut, the application gets it.
+            InputEvent::Key {
+                stroke,
+                class: KeyClass::InputSource,
+                t_ns,
+            } if !self.shared.takes_source_key(stroke) => &InputEvent::Key {
+                stroke: *stroke,
+                class: KeyClass::Reset,
+                t_ns: *t_ns,
+            },
             _ => event,
         };
         let mut line = self.shared.line();
@@ -473,6 +536,17 @@ impl<L: LayoutProvider> Engine<L> {
         } else {
             line.apply(seen, front.kind);
         }
+        if matches!(
+            seen,
+            InputEvent::Key {
+                class: KeyClass::Character | KeyClass::Space | KeyClass::Backspace,
+                ..
+            }
+        ) {
+            line.in_terminal = front.kind == AppKind::Terminal;
+        }
+        let shows_screen =
+            planner::terminal_replaces(&front.id).is_some_and(|rule| rule.screen_text);
         if active && front.kind == AppKind::Terminal {
             match event {
                 // The clipboard is never asked here: the taps must not wait for it.
@@ -483,6 +557,9 @@ impl<L: LayoutProvider> Engine<L> {
                 InputEvent::Dragged { .. } => {
                     let before = line.count_at_press.take();
                     line.drag = Some(drag::Watch::new(before, Instant::now()));
+                    if shows_screen && line.typed.is_empty() && !line.memory.is_empty() {
+                        let _ = self.jobs.send(Job::TakeUp(line.serial));
+                    }
                     let _ = self.jobs.send(Job::Watch);
                 }
                 InputEvent::Key {
@@ -560,7 +637,10 @@ impl<L: LayoutProvider> Engine<L> {
             Task::LastWord
         };
         self.shared.busy.store(true, Ordering::Release);
-        let dragged = line.drag.is_some() && !snapshot.keys.is_empty();
+        // With nothing remembered, a drag that the program copied still gets the sound.
+        let dragged = line
+            .drag
+            .is_some_and(|watch| !snapshot.keys.is_empty() || (shows_screen && watch.has_copy()));
         let job = Job::Operation(Box::new(Operation {
             dragged,
             line: snapshot,
@@ -646,6 +726,14 @@ pub trait ReleaseKeys {
     fn extend(&self, time: Duration) -> bool;
 }
 
+/// The one assumption about the cursor: a drag of the mouse leaves the cursor of the program
+/// where it was. So if the drag is the only button press since the last key, the cursor is
+/// still right after the remembered keys. Measured with the cursor at the end of the line
+/// (artifacts/36); in the middle of a line it is still to be confirmed.
+fn cursor_after_keys(clicks: u32) -> bool {
+    clicks == 1
+}
+
 /// Why a line is not known from its start.
 fn unknown(line: &LineSnapshot) -> Rule {
     if line.switched_away {
@@ -683,6 +771,7 @@ fn in_order(jobs: impl Iterator<Item = Job>) -> VecDeque<Job> {
             | Job::Settle(_)
             | Job::Press(_)
             | Job::Home(_)
+            | Job::TakeUp(_)
             | Job::CopyAgain
             | Job::Watch => {
                 ordered.push_back(job);
@@ -794,6 +883,22 @@ where
         }
     }
 
+    fn take_up(&self, serial: u64) {
+        let Some(field) = self.screen.field(SCREEN_LIMIT) else {
+            return;
+        };
+        let mut line = self.shared.line();
+        if line.serial != serial || !line.typed.is_empty() {
+            return;
+        }
+        if let Some(Remembered::Terminal(keys)) = line.memory.get(field, Instant::now()) {
+            line.memory.remove(field);
+            line.typed.take_up(&keys);
+            line.home = Some(field);
+            line.in_terminal = true;
+        }
+    }
+
     /// The window for the copy is opened again only while the clipboard still holds the copy of
     /// the drag, so that nothing another program put there is taken up.
     fn expect_copy_again(&self) {
@@ -865,6 +970,7 @@ where
             Job::Forget => self.forget_field(),
             Job::Press(press) => self.note_press(press),
             Job::Home(serial) => self.note_home(serial),
+            Job::TakeUp(serial) => self.take_up(serial),
             Job::CopyAgain => self.expect_copy_again(),
             // The follow-up does the watching.
             Job::Watch => {}
@@ -1018,25 +1124,30 @@ where
             // After a double click, or a click and a drag, the cursor may be anywhere in the
             // line; where the program owns the selection it is never known.
             let to_end = from_drag || (rule.clicks_move_cursor && job.details.get().clicks > 1);
+            let program = from_drag && rule.screen_text;
+            // Where the cursor still is, Backspaces erase the typed keys without Ctrl+E.
+            let send_end = to_end && !(program && cursor_after_keys(job.details.get().clicks));
             // Ctrl+E and Backspaces erase the right text only if the keys are the whole line,
-            // or if the screen shows that the line ends with them.
+            // in their order, or if the screen shows that the line ends with them.
             let known = job.line.known_from_start;
-            let by_screen = from_drag && rule.screen_text && !known;
+            let by_screen = program && (!known || job.line.cursor_unsure);
             if to_end && !known && !by_screen {
                 return self.refuse(job, unknown(&job.line));
             }
-            // Another tab or split of the terminal has another line.
+            // Another tab or split of the terminal has another line. Where the program owns
+            // the selection, no answer counts as another one.
+            let home = self.shared.line().home;
             if to_end
-                && let Some(home) = self.shared.line().home
-                && self
-                    .screen
-                    .field(SCREEN_LIMIT)
-                    .is_some_and(|field| field != home)
+                && let Some(home) = home
+                && match self.screen.field(SCREEN_LIMIT) {
+                    Some(field) => field != home,
+                    None => program,
+                }
             {
                 return self.refuse(job, Rule::TypedElsewhere);
             }
             if by_screen {
-                if let Err(why) = self.seen_on_screen(job, &selected) {
+                if let Err(why) = self.seen_on_screen(job, &selected, send_end) {
                     return match why {
                         Rule::Changed => job.left(why),
                         why => self.refuse(job, why),
@@ -1044,8 +1155,8 @@ where
                 }
                 // Keys typed after a click are at the end too: the screen showed it.
                 rule.clicks_move_cursor = false;
-            } else if from_drag && rule.screen_text && self.screen_contradicts(job) {
-                return self.refuse(job, Rule::ScreenTailDiffers);
+            } else if program && let Some(why) = self.screen_contradicts(job, &selected) {
+                return self.refuse(job, why);
             }
             let tail =
                 planner::terminal_tail(&job.line, &selected, &converted.text, &job.pair, rule);
@@ -1092,7 +1203,7 @@ where
             if !self.may_go_on(job) {
                 return job.left(Rule::Changed);
             }
-            if to_end && !self.injector.chord(drag::LINE_END) {
+            if send_end && !self.injector.chord(drag::LINE_END) {
                 return job.left(Rule::Changed);
             }
             self.injector
@@ -1120,37 +1231,56 @@ where
         }
     }
 
-    /// For a line whose start was never seen: the input field on the screen is one row, ends
-    /// with the remembered keys and holds the selection once. Ctrl+E then goes to the end of
-    /// what was typed, whatever stands before it.
-    fn seen_on_screen(&self, job: &Operation, selected: &str) -> Result<(), Rule> {
+    /// For a line whose keys may not be all of it, or not in this order: the input field on
+    /// the screen ends with the remembered keys and holds the selection once. Without Ctrl+E
+    /// the cursor is right after these keys, so the field may have several rows; with it the
+    /// field must be one row that holds nothing but them.
+    fn seen_on_screen(&self, job: &Operation, selected: &str, send_end: bool) -> Result<(), Rule> {
         if job.line.keys.is_empty() {
             return Err(Rule::NothingTyped);
         }
         // Without knowing where the keys went, the screen cannot be told to be theirs.
         let Some(home) = self.shared.line().home else {
-            return Err(unknown(&job.line));
+            return Err(if job.line.known_from_start {
+                Rule::Clicks
+            } else {
+                unknown(&job.line)
+            });
         };
         if self.screen.field(SCREEN_LIMIT) != Some(home) {
             return Err(Rule::TypedElsewhere);
         }
         let typed = planner::typed_text(&job.line.keys, &job.pair).ok_or(Rule::NotInCommand)?;
         let rows = self.fresh_field(job)?;
-        let [row] = rows.as_slice() else {
+        // Ctrl+E reaches only the end of the first line of a prompt of two.
+        if send_end && rows.len() > 1 {
             return Err(Rule::PromptRows);
-        };
+        }
         if !planner::field_ends_with(&rows, &typed) {
             return Err(Rule::ScreenTailDiffers);
         }
-        match planner::times_in_field(row, selected) {
-            0 => Err(Rule::NotInCommand),
-            1 => Ok(()),
-            _ => Err(Rule::FoundTwice),
+        match planner::times_in_field(&rows, selected) {
+            0 => return Err(Rule::NotInCommand),
+            1 => {}
+            _ => return Err(Rule::FoundTwice),
         }
+        // Ctrl+E goes behind blanks that the screen does not show. There are none only if the
+        // whole line was typed here and the field holds nothing else.
+        let whole = job.line.known_from_start
+            && rows
+                .first()
+                .is_some_and(|row| planner::field_is(row, &typed));
+        if send_end && !whole {
+            return Err(Rule::BlankNotExcluded);
+        }
+        Ok(())
     }
 
     /// Waits until the screen text can show the last change, then until two reads agree on the
     /// input field. The user's keys stay held.
+    ///
+    /// That the text is new rests on the wait alone: Ghostty serves the same stored text for
+    /// half a second, so the second read differs only if that copy ran out between the two.
     fn fresh_field(&self, job: &Operation) -> Result<Vec<String>, Rule> {
         let deadline = Instant::now() + SCREEN_WAIT;
         let mut last = None;
@@ -1182,18 +1312,19 @@ where
 
     /// A line taken for known, against a screen that costs no waiting: an input field that
     /// does not end with the typed keys (a dropped file, a cursor that was inside older text,
-    /// an answer to a question).
-    fn screen_contradicts(&self, job: &Operation) -> bool {
+    /// an answer to a question) or holds the selection more than once.
+    fn screen_contradicts(&self, job: &Operation, selected: &str) -> Option<Rule> {
         if !self.screen_is_current() {
-            return false;
+            return None;
         }
-        let Some(typed) = planner::typed_text(&job.line.keys, &job.pair) else {
-            return false;
-        };
-        self.screen
-            .screen_text(SCREEN_LIMIT)
-            .and_then(|text| claude_prompt::input_field(&text))
-            .is_some_and(|rows| !planner::field_ends_with(&rows, &typed))
+        let typed = planner::typed_text(&job.line.keys, &job.pair)?;
+        let text = self.screen.screen_text(SCREEN_LIMIT)?;
+        let rows = claude_prompt::input_field(&text)?;
+        if !planner::field_ends_with(&rows, &typed) {
+            Some(Rule::ScreenTailDiffers)
+        } else {
+            (planner::times_in_field(&rows, selected) != 1).then_some(Rule::FoundTwice)
+        }
     }
 
     /// Accessibility first, then Cmd+C where its "nothing selected" cannot be trusted.
@@ -1338,6 +1469,9 @@ where
         if text.chars().count() < MIN_DRAGGED_CHARS {
             return Err(Rule::TooShort);
         }
+        if job.line.keys.is_empty() {
+            return Err(Rule::NothingKept);
+        }
         let matches = planner::occurrences(&job.line, &text, &job.pair);
         job.note(|d| d.matches = matches);
         match matches {
@@ -1420,7 +1554,8 @@ where
                 self.shared.line().memory.remove(field);
                 self.swap_back(job, &last, erase, to);
             }
-            None => job.left(Rule::OtherField),
+            // A terminal never gets here: it keeps no memory to recall.
+            Some(Remembered::Terminal(_)) | None => job.left(Rule::OtherField),
         }
     }
 
@@ -1570,9 +1705,6 @@ where
                     let count = keys.len();
                     line.typed.replace_tail(count, &keys);
                     line.clicks = 0;
-                    if job.details.get().rule == Rule::ScreenAccepted {
-                        line.typed.verified();
-                    }
                 }
                 None => line.typed.lose(),
             }
@@ -2714,6 +2846,7 @@ mod tests {
                 Job::Settle(_) => "settle".into(),
                 Job::Press(_) => "press".into(),
                 Job::Home(_) => "home".into(),
+                Job::TakeUp(_) => "take up".into(),
                 Job::CopyAgain => "copy again".into(),
                 Job::Watch => "watch".into(),
             })
@@ -3160,7 +3293,7 @@ mod tests {
         );
     }
 
-    const REPLACED: [&str; 4] = ["LineEnd", "type 4 риgh", "select 2", "release"];
+    const REPLACED: [&str; 3] = ["type 4 риgh", "select 2", "release"];
 
     #[test]
     fn a_selection_the_program_copied_is_replaced_from_the_end_and_turned_back() {
@@ -3169,7 +3302,7 @@ mod tests {
         program_copies(&rig, "hb", None);
         assert_eq!(
             run_selection(&mut rig),
-            ["LineEnd", "type 4 риgh", "select 2", "release"]
+            ["type 4 риgh", "select 2", "release"]
         );
         let (record, names) = record(&rig);
         assert_eq!(
@@ -3236,7 +3369,7 @@ mod tests {
         program_copies(&rig, "hb", None);
         assert_eq!(
             run_selection(&mut rig),
-            ["LineEnd", "type 4 риgh", "select 2", "release"]
+            ["type 4 риgh", "select 2", "release"]
         );
     }
 
@@ -3276,7 +3409,7 @@ mod tests {
             ["type 4 риgh", "select 2", "release"]
         );
         // Ghostty's own selection: not after a plain drag, but after a double click.
-        for (clicks, expected) in [(1, &REPLACED[1..]), (2, &REPLACED[..])] {
+        for (clicks, expected) in [(1, 3), (2, 4)] {
             let mut rig = prompt(GHOSTTY);
             for _ in 0..clicks {
                 click(&mut rig);
@@ -3286,7 +3419,7 @@ mod tests {
                 screen_after(&rig, "gh");
             }
             let done = run_selection(&mut rig);
-            assert_eq!(done.len(), expected.len(), "{done:?}");
+            assert_eq!(done.len(), expected, "{done:?}");
             assert_eq!(done[0] == "LineEnd", clicks == 2);
         }
     }
@@ -3381,7 +3514,7 @@ mod tests {
         program_copies(&rig, "hb", None);
         assert_eq!(
             run_selection(&mut rig),
-            ["LineEnd", "type 2 ри", "select 2", "release"]
+            ["type 2 ри", "select 2", "release"]
         );
         // Longer than what is remembered.
         let mut rig = prompt(GHOSTTY);
@@ -3447,7 +3580,7 @@ mod tests {
         let mut rig = prompt(GHOSTTY);
         dragged(&mut rig);
         program_copies(&rig, " hb", None);
-        assert_eq!(run_selection(&mut rig)[0], "LineEnd");
+        assert_eq!(run_selection(&mut rig)[0], "type 5  риgh");
         record(&rig);
         sound(&mut rig, "turn_back_not_verified");
     }
@@ -3485,7 +3618,7 @@ mod tests {
         (done, record(rig).1[3])
     }
 
-    const CONVERTED: [&str; 4] = ["LineEnd", "type 2 ри", "select 2", "release"];
+    const CONVERTED: [&str; 3] = ["type 2 ри", "select 2", "release"];
 
     #[test]
     fn an_enter_on_an_unknown_line_does_not_make_it_known() {
@@ -3565,13 +3698,13 @@ mod tests {
         let mut rig = prompt(GHOSTTY);
         dragged(&mut rig);
         program_copies(&rig, "hb", None);
-        assert_eq!(run_selection(&mut rig)[1], "type 4 риgh");
+        assert_eq!(run_selection(&mut rig), REPLACED);
         record(&rig);
         dragged(&mut rig);
         program_copies(&rig, "gh ", None);
         assert_eq!(
             run_selection(&mut rig),
-            ["LineEnd", "type 7 пр риgh", "select 2", "release"]
+            ["type 7 пр риgh", "select 2", "release"]
         );
         record(&rig);
         // What is no longer there is refused with the sound.
@@ -3580,6 +3713,7 @@ mod tests {
         sound(&mut rig, "terminal_text_not_in_typed_command");
         dragged(&mut rig);
         program_copies(&rig, "пр", None);
+        // Two drags since the last key: the line end is sent again.
         assert_eq!(run_selection(&mut rig)[0], "LineEnd");
     }
 
@@ -3697,7 +3831,7 @@ mod tests {
         (done, record(rig).1[3])
     }
 
-    const SCREEN_CONVERTED: [&str; 4] = ["LineEnd", "type 2 ри", "select 2", "release"];
+    const SCREEN_CONVERTED: [&str; 3] = CONVERTED;
 
     fn refused_on_screen(mut rig: Rig, rule: &str) {
         let (done, why) = drag_over(&mut rig, "hb");
@@ -3706,7 +3840,7 @@ mod tests {
     }
 
     #[test]
-    fn after_a_switch_a_matching_screen_is_enough_and_the_line_is_known_then() {
+    fn after_a_switch_a_matching_screen_is_enough() {
         let mut rig = switched();
         on_screen(&rig, &["older words gh hb"]);
         let (done, why) = drag_over(&mut rig, "hb");
@@ -3715,8 +3849,8 @@ mod tests {
         // Another word of it goes the ordinary way.
         on_screen(&rig, &["older words gh ри"]);
         let (done, why) = drag_over(&mut rig, "gh");
-        assert_eq!(done, ["LineEnd", "type 5 пр ри", "select 2", "release"]);
-        assert_eq!(why, "-");
+        assert_eq!(done, ["type 5 пр ри", "select 2", "release"]);
+        assert_eq!(why, "accepted_by_screen_text");
     }
 
     #[test]
@@ -3740,9 +3874,10 @@ mod tests {
     #[test]
     fn a_screen_without_one_row_field_gives_the_sound() {
         let several = "screen_prompt_field_has_several_rows";
-        // Wrapped, a second line, and an empty second line look alike.
+        // Ctrl+E is needed after a click, and reaches only the end of a first line.
         for field in ["older\n  gh hb", "gh\n  hb", "gh hb\n"] {
-            let rig = switched();
+            let mut rig = switched();
+            click(&mut rig);
             on_screen(&rig, &[field]);
             refused_on_screen(rig, several);
         }
@@ -3772,7 +3907,7 @@ mod tests {
         serve(&mut rig);
         on_screen(&rig, &["слово ри"]);
         let (done, why) = drag_over(&mut rig, "ри");
-        assert_eq!(done, ["LineEnd", "type 2 hb", "select 1", "release"]);
+        assert_eq!(done, ["type 2 hb", "select 1", "release"]);
         assert_eq!(why, "accepted_by_screen_text");
     }
 
@@ -3818,7 +3953,7 @@ mod tests {
             let mut rig = prompt(GHOSTTY);
             on_screen(&rig, &[field]);
             let (done, why) = drag_hb_once(&mut rig);
-            let typed_over = ["LineEnd", "type 2 ир", "select 2", "release"];
+            let typed_over = ["type 2 ир", "select 2", "release"];
             assert_eq!((done, why), (vec_of(&typed_over), "-"), "{field}");
         }
         // Not fresh yet: no waiting, no check.
@@ -3841,11 +3976,269 @@ mod tests {
     #[test]
     fn the_input_source_shortcut_keeps_the_line() {
         let mut rig = prompt(GHOSTTY);
+        source_keys(&rig, true, true);
         key_event(&mut rig, SPACE, KeyClass::InputSource);
         rig.typed(&[SPACE, 4, 11]);
         key_event(&mut rig, SPACE, KeyClass::InputSource);
         let line = rig.shared().line().typed.snapshot();
         assert!(line.known_from_start);
         assert_eq!(line.keys.len(), 10);
+    }
+
+    fn source_keys(rig: &Rig, control_space: bool, control_option_space: bool) {
+        rig.shared().set_source_keys(SourceKeys {
+            control_space,
+            control_option_space,
+        });
+    }
+
+    /// A shortcut the system does not take reaches the application, which may edit the line.
+    #[test]
+    fn control_space_keeps_the_line_only_where_the_system_takes_it() {
+        for (control, option_held, kept) in [
+            (true, false, true),
+            (false, false, false),
+            (true, true, false),
+        ] {
+            let mut rig = prompt(GHOSTTY);
+            source_keys(&rig, control, false);
+            let stroke = KeyStroke {
+                code: SPACE,
+                mods: Mods {
+                    option: option_held,
+                    ..Mods::default()
+                },
+                layout: EN,
+            };
+            let class = KeyClass::InputSource;
+            rig.engine.handle(
+                &InputEvent::Key {
+                    stroke,
+                    class,
+                    t_ns: 0,
+                },
+                false,
+            );
+            let line = rig.shared().line().typed.snapshot();
+            assert_eq!(!line.keys.is_empty(), kept, "{control} {option_held}");
+        }
+    }
+
+    /// Known line, a click, more typing: the order of the keys is proven by the screen, and
+    /// no Ctrl+E is sent since the cursor is still after them.
+    #[test]
+    fn a_click_before_the_last_keys_is_settled_by_the_screen() {
+        let mut rig = prompt(GHOSTTY);
+        at_field(&rig, 7);
+        click(&mut rig);
+        rig.typed(&[SPACE, 4, 11]);
+        serve(&mut rig);
+        on_screen(&rig, &["gh hbgh hb"]);
+        // "hb" stands twice.
+        let (_, why) = drag_over(&mut rig, "hb");
+        assert_eq!(why, "terminal_text_found_more_than_once");
+        let mut rig = prompt(GHOSTTY);
+        click(&mut rig);
+        rig.typed(&[SPACE, 11, 4]);
+        // The tab is noted at the start of a word.
+        at_field(&rig, 7);
+        rig.typed(&[SPACE, 5]);
+        serve(&mut rig);
+        on_screen(&rig, &["gh hbgh bh g"]);
+        let (done, why) = drag_over(&mut rig, "bh");
+        assert_eq!(done, ["type 4 ир g", "select 2", "release"]);
+        assert_eq!(why, "accepted_by_screen_text");
+        // Without the screen to show it, the sound.
+        let mut rig = prompt(GHOSTTY);
+        click(&mut rig);
+        at_field(&rig, 7);
+        rig.typed(&[SPACE, 11, 4]);
+        serve(&mut rig);
+        assert_eq!(drag_over(&mut rig, "bh").1, "screen_prompt_field_not_found");
+    }
+
+    /// Blanks at the end of the field are not on the screen, and Ctrl+E would go behind them.
+    #[test]
+    fn no_line_end_is_sent_where_a_blank_may_be_at_the_end() {
+        let blank = "screen_cannot_exclude_blank_at_end";
+        // Not known from its start, and a click after the last key.
+        let mut rig = switched();
+        on_screen(&rig, &["gh hb"]);
+        click(&mut rig);
+        assert_eq!(
+            drag_over(&mut rig, "hb"),
+            (vec_of(&["beep", "release"]), blank)
+        );
+        // Known, keys out of order, and a click after the last key: exact only if the field
+        // holds nothing but the typed keys.
+        for (field, expected) in [
+            ("gh hbgh bh", "accepted_by_screen_text"),
+            ("x gh hbgh bh", blank),
+        ] {
+            let mut rig = prompt(GHOSTTY);
+            click(&mut rig);
+            at_field(&rig, 7);
+            rig.typed(&[SPACE, 11, 4]);
+            serve(&mut rig);
+            click(&mut rig);
+            on_screen(&rig, &[field]);
+            let (done, why) = drag_over(&mut rig, "bh");
+            assert_eq!(why, expected, "{field}");
+            assert_eq!(done[0] == "LineEnd", why != blank);
+        }
+    }
+
+    #[test]
+    fn several_rows_are_taken_while_the_cursor_is_after_the_keys() {
+        for field in ["older words\n  gh hb", "older gh\n  hb", "gh hb\n"] {
+            let mut rig = switched();
+            on_screen(&rig, &[field]);
+            let (done, why) = drag_over(&mut rig, "hb");
+            assert_eq!(
+                (done, why),
+                (vec_of(&CONVERTED), "accepted_by_screen_text"),
+                "{field}"
+            );
+        }
+        // A second line made with Shift+Enter: what stands above it is not remembered.
+        let mut rig = switched();
+        key_event(&mut rig, 36, KeyClass::Reset);
+        rig.typed(&[5, 5]);
+        serve(&mut rig);
+        on_screen(&rig, &["gh hb\n  gg"]);
+        assert_eq!(
+            drag_over(&mut rig, "hb").1,
+            "terminal_text_not_in_typed_command"
+        );
+    }
+
+    /// "gh hb" typed in Ghostty, another application, back with nothing typed.
+    fn returned(by_keys: bool) -> Rig {
+        let mut rig = Rig::new();
+        front(&rig, GHOSTTY);
+        at_field(&rig, 7);
+        rig.typed(&[5, 4, SPACE, 4, 11]);
+        serve(&mut rig);
+        if by_keys {
+            key_event(&mut rig, 48, KeyClass::Switch);
+        } else {
+            click(&mut rig);
+        }
+        front(&rig, "org.mozilla.firefox");
+        rig.engine.handle(&InputEvent::FocusChanged, false);
+        if by_keys {
+            key_event(&mut rig, 48, KeyClass::Switch);
+        } else {
+            click(&mut rig);
+        }
+        front(&rig, GHOSTTY);
+        rig.engine.handle(&InputEvent::FocusChanged, false);
+        serve(&mut rig);
+        rig.log.lock().unwrap().clear();
+        rig
+    }
+
+    /// Drags, lets the worker take up what was kept, and asks.
+    fn drag_back(rig: &mut Rig, selected: &str) -> (Vec<String>, &'static str) {
+        dragged(rig);
+        serve(rig);
+        program_copies(rig, selected, None);
+        rig.worker.follow_up();
+        let done = run_selection(rig);
+        (done, record(rig).1[3])
+    }
+
+    #[test]
+    fn the_keys_of_a_terminal_line_are_kept_over_another_application() {
+        let mut rig = returned(true);
+        on_screen(&rig, &["gh hb"]);
+        let (done, why) = drag_back(&mut rig, "hb");
+        assert_eq!((done, why), (vec_of(&CONVERTED), "accepted_by_screen_text"));
+        // The screen has the last word.
+        let mut rig = returned(true);
+        on_screen(&rig, &["Try \"fix lint errors\""]);
+        assert_eq!(
+            drag_back(&mut rig, "hb").1,
+            "screen_text_does_not_end_with_typed_keys"
+        );
+        // Back by a click, which may have moved the cursor.
+        let mut rig = returned(false);
+        on_screen(&rig, &["gh hb"]);
+        assert_eq!(
+            drag_back(&mut rig, "hb").1,
+            "screen_cannot_exclude_blank_at_end"
+        );
+        // Another tab has nothing kept: the sound, with its own name.
+        let kept = "terminal_no_typed_keys_for_this_drag";
+        let mut rig = returned(true);
+        at_field(&rig, 8);
+        assert_eq!(
+            drag_back(&mut rig, "hb"),
+            (vec_of(&["beep", "release"]), kept)
+        );
+        // A drag that copied nothing stays without the sound.
+        let mut rig = returned(true);
+        at_field(&rig, 8);
+        dragged(&mut rig);
+        assert!(!run_selection(&mut rig).contains(&"beep".to_owned()));
+        // Secure input and the like drop what is kept.
+        let mut rig = returned(true);
+        rig.shared().forget();
+        assert_eq!(drag_back(&mut rig, "hb").1, kept);
+    }
+
+    #[test]
+    fn a_known_line_is_refused_for_a_second_equal_word_or_an_unanswered_element() {
+        let mut rig = prompt(GHOSTTY);
+        on_screen(&rig, &["bh gh hbgh bh"]);
+        assert_eq!(
+            drag_hb_once(&mut rig).1,
+            "terminal_text_found_more_than_once"
+        );
+        let mut rig = prompt(GHOSTTY);
+        at_field(&rig, 7);
+        rig.typed(&[SPACE, 11, 4]);
+        serve(&mut rig);
+        *rig.worker.screen.field.lock().unwrap() = None;
+        assert_eq!(
+            drag_over(&mut rig, "bh").1,
+            "terminal_typed_in_another_field"
+        );
+    }
+
+    #[test]
+    fn after_an_acceptance_turn_back_typing_and_the_next_prompt_work() {
+        let mut rig = switched();
+        on_screen(&rig, &["old gh hb"]);
+        assert_eq!(drag_over(&mut rig, "hb").0, CONVERTED);
+        // A second trigger turns it back.
+        assert_eq!(
+            run_selection(&mut rig),
+            ["type 2 hb", "select 1", "release"]
+        );
+        record(&rig);
+        // Typing on, and another word of the line.
+        rig.typed(&[SPACE, 5, 5]);
+        serve(&mut rig);
+        on_screen(&rig, &["old gh hb gg"]);
+        let (done, why) = drag_over(&mut rig, "gg");
+        let typed_over = vec_of(&["type 2 пп", "select 2", "release"]);
+        assert_eq!((done, why), (typed_over, "accepted_by_screen_text"));
+        // Older text stays unseen: a click after the last key still refuses the line end.
+        on_screen(&rig, &["old gh hb пп"]);
+        click(&mut rig);
+        assert_eq!(
+            drag_over(&mut rig, "gh").1,
+            "screen_cannot_exclude_blank_at_end"
+        );
+        // The next prompt is known from its start.
+        rig.engine.layouts.current.store(EN.0, Ordering::Release);
+        interrupt(&mut rig);
+        assert!(rig.shared().line().typed.snapshot().known_from_start);
+        rig.typed(&[4, 11]);
+        serve(&mut rig);
+        on_screen(&rig, &["hb"]);
+        let (done, why) = drag_over(&mut rig, "hb");
+        assert_eq!((done, why), (vec_of(&CONVERTED), "-"));
     }
 }

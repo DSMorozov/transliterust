@@ -127,11 +127,14 @@ impl TypedLine {
         }
     }
 
-    /// The screen showed that the line ends with the remembered keys: it counts as known.
-    pub fn verified(&mut self) {
-        self.known_from_start = true;
-        self.switched_away = false;
-        self.cursor_unsure = false;
+    /// Takes up the keys of a terminal line again after another application was in front. The
+    /// line is not known: only the screen can show that they are still there.
+    pub fn take_up(&mut self, keys: &[KeyStroke]) {
+        self.restart();
+        self.replace_tail(0, keys);
+        self.boundary = self.keys.len();
+        self.state = EditState::Suspect;
+        self.switched_away = true;
     }
 
     /// Copy of the remembered line.

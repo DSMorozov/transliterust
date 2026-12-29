@@ -137,6 +137,9 @@ names!(
         PromptRows = "screen_prompt_field_has_several_rows",
         ScreenTailDiffers = "screen_text_does_not_end_with_typed_keys",
         ScreenStale = "screen_text_not_fresh_in_time",
+        /// Ctrl+E is needed, and a blank that the screen does not show may be at the end.
+        BlankNotExcluded = "screen_cannot_exclude_blank_at_end",
+        NothingKept = "terminal_no_typed_keys_for_this_drag",
         TooShort = "drag_selection_too_short",
         DoubleClick = "terminal_double_click_selection_not_readable",
         NoMemoryHere = "no_field_memory_in_this_application",

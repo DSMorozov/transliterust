@@ -36,6 +36,7 @@ use transliterust::platform::macos::permissions::{self, PermissionWatcher};
 use transliterust::platform::macos::selection::AxSelection;
 use transliterust::platform::macos::settings_store::DefaultsStore;
 use transliterust::platform::macos::status_item::{CLOSE_PANEL, MenuBar};
+use transliterust::platform::macos::system_shortcuts::input_source_keys;
 use transliterust::platform::macos::{app_kind, autostart, ffi};
 use transliterust::platform::{Alert, AppControl, LayoutProvider, SettingsStore};
 use transliterust::worker::{Engine, Front, Job, ReleaseKeys, SCREEN_SETTLE, Shared, Worker};
@@ -196,6 +197,8 @@ impl App {
             self.shared.forget();
         }
         self.shared.expire();
+        // Changed in System Settings while the application runs.
+        self.shared.set_source_keys(input_source_keys());
         if let Some(menu) = self.menu.get() {
             // The real state, whatever notices were lost.
             self.shared.set_panel_shown(menu.is_panel_shown());
@@ -374,6 +377,7 @@ fn main() {
     let layouts = MacLayouts::default();
     let current_tap = CurrentTap::default();
     let (jobs, queue) = mpsc::channel();
+    shared.set_source_keys(input_source_keys());
     let worker = Worker {
         layouts: layouts.clone(),
         injector: MacInjector::default(),

@@ -139,32 +139,53 @@ pub fn typed_text(keys: &[KeyStroke], pair: &LayoutPair) -> Option<String> {
 }
 
 /// Whether the input field on the screen ends with what was typed. Blanks at the end of a row
-/// are not shown. In a field of several rows the breaks may have replaced spaces, so blanks do
-/// not count there.
+/// are not shown, so those at the end of the keys and at a break between rows are not compared.
 pub fn field_ends_with(rows: &[String], typed: &str) -> bool {
-    let typed = comparable(typed.trim_end());
-    if typed.is_empty() {
+    let typed: Vec<char> = comparable(typed.trim_end()).chars().collect();
+    let mut left = typed.as_slice();
+    if left.is_empty() {
         return false;
     }
-    match rows {
-        [row] => comparable(row.trim_end()).ends_with(&typed),
-        rows => {
-            let dense = |text: &str| -> String { text.split_whitespace().collect() };
-            dense(&comparable(&rows.concat())).ends_with(&dense(&typed))
+    for (index, row) in rows.iter().enumerate().rev() {
+        let row: Vec<char> = comparable(row.trim_end()).chars().collect();
+        if left.len() <= row.len() {
+            return row.ends_with(left);
+        }
+        // The rest is on the rows above; the space at the break was dropped.
+        let Some(head) = left.strip_suffix(row.as_slice()).filter(|_| index > 0) else {
+            return false;
+        };
+        let end = head
+            .iter()
+            .rposition(|&c| c != ' ')
+            .map_or(0, |last| last + 1);
+        left = &head[..end];
+        if left.is_empty() {
+            return true;
         }
     }
+    false
 }
 
-/// How many times `selected` stands in the row of the input field.
-pub fn times_in_field(row: &str, selected: &str) -> usize {
-    let row: Vec<char> = comparable(row).chars().collect();
+/// Whether the single row of the field holds exactly the typed text, blanks at its end aside.
+pub fn field_is(row: &str, typed: &str) -> bool {
+    comparable(row.trim_end()) == comparable(typed.trim_end())
+}
+
+/// How many times `selected` stands in the input field. A break between rows may stand for a
+/// space or for nothing: the larger count is taken.
+pub fn times_in_field(rows: &[String], selected: &str) -> usize {
     let wanted: Vec<char> = comparable(selected).chars().collect();
     if wanted.is_empty() {
         return 0;
     }
-    row.windows(wanted.len())
-        .filter(|window| *window == wanted.as_slice())
-        .count()
+    let count = |text: String| {
+        let text: Vec<char> = comparable(&text).chars().collect();
+        text.windows(wanted.len())
+            .filter(|window| *window == wanted.as_slice())
+            .count()
+    };
+    count(rows.join(" ")).max(count(rows.concat()))
 }
 
 /// Whether the text after the selection is what follows it in the typed line `tail`, and
