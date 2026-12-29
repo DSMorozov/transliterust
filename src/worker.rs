@@ -68,9 +68,9 @@ const PANEL_FRESH: Duration = Duration::from_secs(3);
 const MIN_DRAGGED_CHARS: usize = 2;
 /// Time the focused application gets to follow the switch before held keys are re-posted.
 const SETTLE: Duration = Duration::from_millis(50);
-/// Time the program in the terminal gets to draw what a key did (measured: a read 10 ms after
-/// the key holds it).
-const AFTER_KEY: Duration = Duration::from_millis(30);
+/// Time the program in the terminal gets to draw what a key did before the screen is read. A
+/// read made too early costs the whole lifetime of the screen text before the next one.
+const AFTER_KEY: Duration = Duration::from_millis(80);
 /// Typed at the end of the input to see where it ends, and erased again.
 const MARKER: char = '.';
 /// Most Left arrows sent to turn back; 142 were measured.
@@ -831,6 +831,16 @@ fn shown(rows: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// The program's input field in a screen text; `None` if it is not there.
+fn field_of(text: &str) -> Option<Field> {
+    let rows = claude_prompt::input_field(text)?;
+    Some(Field {
+        rows: shown(&rows),
+        width: claude_prompt::width(text),
+        vim: claude_prompt::vim_commands(text),
+    })
+}
+
 /// Why a line is not known from its start.
 fn unknown(line: &LineSnapshot) -> Rule {
     if line.switched_away {
@@ -1049,13 +1059,7 @@ where
 
     /// The program's input field on the screen now.
     fn read_field(&self) -> Option<Field> {
-        let text = self.read_screen()?;
-        let rows = claude_prompt::input_field(&text)?;
-        Some(Field {
-            rows: shown(&rows),
-            width: claude_prompt::width(&text),
-            vim: claude_prompt::vim_commands(&text),
-        })
+        field_of(&self.read_screen()?)
     }
 
     /// Reads the field once the program has copied a drag, so that it is known what the field
@@ -1444,9 +1448,33 @@ where
         self.may_go_on(job)
     }
 
+    /// Waits until a read gives a new screen text, whatever happens meanwhile: used after
+    /// something was erased, when the operation has to be finished.
+    fn outwait_screen(&self) {
+        while !self.screen_expired() {
+            self.keys.extend(SELECTION_HOLD);
+            thread::sleep(FOLLOW_STEP);
+        }
+    }
+
+    /// Whether what is typed now would go to another place than `area`. No answer is no
+    /// sign of that.
+    fn moved_away(&self, job: &Operation, area: FieldId) -> bool {
+        self.shared.front.load().id != job.app_id
+            || self.shared.panel_shown()
+            || self
+                .screen
+                .field(SCREEN_LIMIT)
+                .is_some_and(|field| field != area)
+    }
+
     /// A selection that the program in the terminal made at a drag: one Backspace removes it
     /// (measured: artifacts/50 and 54), and the field is read to see that it did, before the
     /// converted text is typed. Then Ctrl+E brings the cursor to the end of the line.
+    ///
+    /// Once the Backspace is sent nothing that happens stops the operation: a click or a new
+    /// drag within these tens of milliseconds moves no cursor by a drag, and giving up would
+    /// leave the text erased. Only where the keys would go elsewhere nothing is typed.
     fn replace_live(
         &self,
         job: &Operation,
@@ -1460,26 +1488,31 @@ where
         if !self.wait_new_screen(job) {
             return job.left(Rule::Changed);
         }
-        let outcome = |after: &Option<Field>| match after {
-            Some(after) => live_field::removed(before, selected, &after.rows),
-            None => Removed::Other,
+        // `None`: the screen could not be read at all.
+        let read = || {
+            let text = self.read_screen()?;
+            Some(field_of(&text))
+        };
+        let outcome = |after: &Option<Option<Field>>| match after {
+            Some(Some(after)) => live_field::removed(before, selected, &after.rows),
+            _ => Removed::Other,
         };
         self.injector.type_over(1, &[]);
         thread::sleep(AFTER_KEY);
-        let mut removed = outcome(&self.read_field());
+        let mut after = read();
         // The program may not have drawn the change yet, or one read went wrong.
-        if matches!(removed, Removed::Nothing | Removed::Other) && self.wait_new_screen(job) {
-            removed = outcome(&self.read_field());
+        if matches!(outcome(&after), Removed::Nothing | Removed::Other) {
+            self.outwait_screen();
+            after = read();
+        }
+        if self.moved_away(job, area) {
+            self.drop_drag(job, true);
+            return self.refuse(job, Rule::LiveMoved);
         }
         let put_back = |text: &str| {
             self.injector.type_over(0, &planner::typed_chars(text, to));
         };
-        // A click moved the cursor, or the keys are no longer held: nothing more is sent.
-        if !self.may_go_on(job) {
-            self.drop_drag(true);
-            return self.refuse(job, Rule::LiveInterrupted);
-        }
-        let (slot, blank, rule) = match removed {
+        let (slot, blank, rule) = match outcome(&after) {
             Removed::Selection(slot) => (slot, "", Rule::LiveReplaced),
             Removed::SelectionAndBlank(slot) => (slot, " ", Rule::LiveReplacedBlank),
             // Not selected in the input: the Backspace took its last character.
@@ -1500,7 +1533,21 @@ where
                     .live_failures
                     .fetch_add(counted, Ordering::AcqRel)
                     + counted;
-                self.drop_drag(true);
+                // What was erased is typed again where the field shows it gone, or cannot
+                // be read. Where no field is shown, something else may take the keys.
+                let gone = match &after {
+                    Some(Some(after)) => {
+                        live_field::count(&after.rows, selected)
+                            < live_field::count(before, selected)
+                    }
+                    Some(None) => false,
+                    None => true,
+                };
+                if gone {
+                    put_back(selected);
+                    self.line_end();
+                }
+                self.drop_drag(job, true);
                 let rule = if failures < 2 {
                     Rule::LiveDiffers
                 } else {
@@ -1512,9 +1559,7 @@ where
         self.shared.live_failures.store(0, Ordering::Release);
         let new = format!("{}{blank}", converted.text);
         put_back(&new);
-        if !self.injector.chord(drag::LINE_END) {
-            log::warn!("could not send the line end");
-        }
+        self.line_end();
         job.converted();
         job.left(rule);
         // A word longer than a row hides nothing at its break, which cannot be counted then.
@@ -1534,20 +1579,28 @@ where
         );
     }
 
+    fn line_end(&self) {
+        if !self.injector.chord(drag::LINE_END) {
+            log::warn!("could not send the line end");
+        }
+    }
+
     /// The field is as it was; the drag is used up.
     fn live_refusal(&self, job: &Operation, rule: Rule) {
         self.shared.live_failures.store(0, Ordering::Release);
-        self.drop_drag(false);
+        self.drop_drag(job, false);
         self.refuse(job, rule);
     }
 
-    /// Nothing is selected in the program any more.
-    fn drop_drag(&self, line_unknown: bool) {
+    /// Nothing is selected in the program any more. A drag made meanwhile stays.
+    fn drop_drag(&self, job: &Operation, line_unknown: bool) {
         let mut line = self.shared.line();
-        line.drag = None;
-        line.before = Before::NotWanted;
-        line.live = false;
-        line.ended = false;
+        if line.events == job.events {
+            line.drag = None;
+            line.before = Before::NotWanted;
+            line.live = false;
+            line.ended = false;
+        }
         if line_unknown {
             line.typed.lose();
         }
@@ -1802,23 +1855,33 @@ where
             live_field::hidden_blanks(rows, &expected, MARKER)
         };
         let read = || {
-            self.wait_new_screen(job)
-                .then(|| self.read_field())
-                .flatten()
+            self.outwait_screen();
+            self.read_field()
         };
         let mut field = read();
         // The program may not have drawn the marker yet, or one read went wrong.
         if hidden(&field).is_none() {
             field = read();
         }
-        if !self.may_go_on(job) {
+        if self.moved_away(job, live.area) {
             return self.refuse(job, Rule::MarkerLeft);
+        }
+        let marked = field
+            .as_ref()
+            .is_some_and(|field| live_field::shows_marker(&field.rows, &expected, MARKER));
+        // A click may have moved the cursor: the converted text stays, and only the marker
+        // is erased, from the end of the line, where Ctrl+E is safe to go.
+        if !self.may_go_on(job) {
+            if !marked {
+                return self.refuse(job, Rule::MarkerLeft);
+            }
+            self.line_end();
+            self.injector.type_over(1, &[]);
+            return self.refuse(job, Rule::LiveInterrupted);
         }
         let Some(hidden) = hidden(&field) else {
             // Erased only where it is seen: anything else might take the user's text.
-            let seen =
-                field.is_some_and(|field| live_field::shows_marker(&field.rows, &expected, MARKER));
-            if !seen {
+            if !marked {
                 return self.refuse(job, Rule::MarkerLeft);
             }
             self.injector.type_over(1, &[]);
@@ -1832,9 +1895,7 @@ where
         }
         self.injector
             .type_over(erase, &planner::typed_chars(&last.old, to));
-        if !self.injector.chord(drag::LINE_END) {
-            log::warn!("could not send the line end");
-        }
+        self.line_end();
         job.converted();
         self.finish(job, last.swapped());
     }
@@ -2032,10 +2093,13 @@ where
                 }
                 None => line.typed.lose(),
             }
-            line.drag = None;
-            line.live = false;
-            line.ended = false;
-            line.before = Before::NotWanted;
+            // A drag made during the operation stays as it is.
+            if unchanged {
+                line.drag = None;
+                line.live = false;
+                line.ended = false;
+                line.before = Before::NotWanted;
+            }
             if unchanged && replaced.live.is_some() {
                 line.clicks = 0;
             }
@@ -2175,7 +2239,7 @@ mod tests {
     }
 
     struct Screen {
-        field: Mutex<Option<FieldId>>,
+        field: Arc<Mutex<Option<FieldId>>>,
         at: Mutex<AtCursor>,
         selected: Mutex<Probe>,
         editable: Mutex<Option<bool>>,
@@ -2183,8 +2247,8 @@ mod tests {
         texts: Mutex<VecDeque<String>>,
         /// When the screen text was read.
         reads: Mutex<Vec<Instant>>,
-        /// A click lands during the next read of the screen.
-        click_at_read: Mutex<Option<Arc<Shared>>>,
+        /// Happens during the next read of the screen.
+        at_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         /// The focused text area outside the terminal.
         area: Mutex<Option<FieldId>>,
     }
@@ -2192,9 +2256,8 @@ mod tests {
     impl ScreenReader for Screen {
         fn screen_text(&self, _limit: Duration) -> Option<String> {
             self.reads.lock().unwrap().push(Instant::now());
-            if let Some(shared) = self.click_at_read.lock().unwrap().take() {
-                let click = InputEvent::MouseDown { t_ns: 0 };
-                shared.line().apply(&click, AppKind::Terminal);
+            if let Some(happens) = self.at_read.lock().unwrap().take() {
+                happens();
             }
             let mut texts = self.texts.lock().unwrap();
             if texts.len() > 1 {
@@ -2344,13 +2407,13 @@ mod tests {
                         fail: false,
                     },
                     screen: Screen {
-                        field: Mutex::default(),
+                        field: Arc::default(),
                         at: Mutex::default(),
                         selected: Mutex::new(Probe::Empty),
                         editable: Mutex::new(Some(true)),
                         texts: Mutex::default(),
                         reads: Mutex::default(),
-                        click_at_read: Mutex::default(),
+                        at_read: Mutex::default(),
                         area: Mutex::default(),
                     },
                     clipboard: Board {
@@ -4433,12 +4496,9 @@ mod tests {
 
     #[test]
     fn what_is_not_recognised_twice_in_a_row_switches_the_method_off() {
-        let nothing_typed = acts(&["type 1 ", "beep", "release"]);
+        let put_back = acts(&["type 1 ", "type 0 gh", "LineEnd", "beep", "release"]);
         let mut rig = live("x gh y", "gh");
-        assert_eq!(
-            leaves(&mut rig, &["else"]),
-            (nothing_typed.clone(), DIFFERS)
-        );
+        assert_eq!(leaves(&mut rig, &["else"]), (put_back.clone(), DIFFERS));
         // A recognised result in between starts the count again.
         drag_again(&mut rig, "x gh y", "gh");
         assert_eq!(leaves(&mut rig, &["x  y"]).1, REPLACED_LIVE);
@@ -4448,7 +4508,7 @@ mod tests {
         // The field is covered or gone: the same.
         drag_again(&mut rig, "x gh y", "gh");
         rig.worker.screen.texts.lock().unwrap().clear();
-        assert_eq!(run_selection(&mut rig), ["type 1 ", "beep", "release"]);
+        assert_eq!(run_selection(&mut rig), put_back);
         assert_eq!(record(&rig).1[3], DISABLED);
         drag_again(&mut rig, "x gh y", "gh");
         assert_eq!(
@@ -4597,17 +4657,124 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_click_during_the_operation_stops_it() {
-        let mut rig = live("x gh y", "gh");
-        on_screen(&rig, &["x  y"]);
-        *rig.worker.screen.click_at_read.lock().unwrap() = Some(rig.engine.shared.clone());
-        sound_after_backspace(&mut rig, "live_selection_interrupted_after_backspace");
+    fn at_next_read(rig: &Rig, happens: impl FnOnce() + Send + 'static) {
+        *rig.worker.screen.at_read.lock().unwrap() = Some(Box::new(happens));
     }
 
-    fn sound_after_backspace(rig: &mut Rig, rule: &str) {
-        assert_eq!(run_selection(rig), ["type 1 ", "beep", "release"]);
+    fn press_during_read(rig: &Rig) {
+        let shared = rig.engine.shared.clone();
+        at_next_read(rig, move || {
+            let press = InputEvent::MouseDown { t_ns: 0 };
+            let mut line = shared.line();
+            line.apply(&press, AppKind::Terminal);
+            // And the drag that follows the press.
+            line.drag = Some(drag::Watch::new(None, Instant::now()));
+            line.live = true;
+        });
+    }
+
+    fn sound_after_backspace(rig: &mut Rig, done: &[&str], rule: &str) {
+        assert_eq!(run_selection(rig), done);
         assert_eq!(record(rig).1[3], rule);
+    }
+
+    /// Live run 58, case 13: a new drag while the screen had not yet drawn the Backspace.
+    #[test]
+    fn a_new_drag_during_the_operation_does_not_leave_the_word_erased() {
+        let mut rig = live("x gh y", "gh");
+        press_during_read(&rig);
+        assert_eq!(
+            leaves(&mut rig, &["x gh y", "x  y"]),
+            (replacing("type 0 пр"), REPLACED_LIVE)
+        );
+        // The new drag is not forgotten.
+        let line = rig.shared().line();
+        assert!(line.drag.is_some() && line.live);
+    }
+
+    #[test]
+    fn once_the_backspace_is_sent_the_text_is_finished_or_put_back() {
+        // The keys are no longer held: finished.
+        let mut rig = live("x gh y", "gh");
+        let gone = rig.worker.keys.gone.clone();
+        at_next_read(&rig, move || gone.store(true, Ordering::Release));
+        assert_eq!(leaves(&mut rig, &["x gh y", "x  y"]).1, REPLACED_LIVE);
+        let restored = ["type 1 ", "type 0 gh", "LineEnd", "beep", "release"];
+        // The screen cannot be read.
+        let mut rig = live("x gh y", "gh");
+        rig.worker.screen.texts.lock().unwrap().clear();
+        sound_after_backspace(&mut rig, &restored, DIFFERS);
+        // Something else changed too, and the word is gone.
+        let mut rig = live("x gh y", "gh");
+        on_screen(&rig, &["other"]);
+        sound_after_backspace(&mut rig, &restored, DIFFERS);
+        // The word is still there: nothing was erased of it.
+        let mut rig = live("x gh y", "gh");
+        on_screen(&rig, &["gh changed"]);
+        sound_after_backspace(&mut rig, &["type 1 ", "beep", "release"], DIFFERS);
+        // Something covers the field: keys would go to it.
+        let mut rig = live("x gh y", "gh");
+        *rig.worker.screen.texts.lock().unwrap() = ["a question".into()].into();
+        sound_after_backspace(&mut rig, &["type 1 ", "beep", "release"], DIFFERS);
+    }
+
+    #[test]
+    fn nothing_is_typed_where_the_focus_has_moved_after_the_backspace() {
+        const MOVED: &str = "live_selection_focus_moved_after_backspace";
+        for way in 0..3 {
+            let mut rig = live("x gh y", "gh");
+            let shared = rig.engine.shared.clone();
+            // The element is read by the worker after the screen.
+            match way {
+                0 => at_next_read(&rig, move || {
+                    shared.front.store(Arc::new(Front::default()));
+                }),
+                1 => at_next_read(&rig, move || shared.set_panel_shown(true)),
+                _ => {
+                    let field = rig.worker.screen.field.clone();
+                    at_next_read(&rig, move || {
+                        *field.lock().unwrap() = None.or(Some(OTHER_FIELD))
+                    });
+                }
+            }
+            on_screen(&rig, &["x  y"]);
+            assert_eq!(
+                run_selection(&mut rig),
+                ["type 1 ", "beep", "release"],
+                "{way}"
+            );
+            assert_eq!(record(&rig).1[3], MOVED, "{way}");
+        }
+    }
+
+    const OTHER_FIELD: FieldId = FieldId {
+        pid: 9,
+        window: 9,
+        element: 9,
+    };
+
+    #[test]
+    fn what_happens_before_the_backspace_sends_nothing() {
+        let mut rig = live("x gh y", "gh");
+        rig.worker.keys.gone.store(true, Ordering::Release);
+        assert_eq!(run_selection(&mut rig), ["release"]);
+        let mut rig = live("x gh y", "gh");
+        click(&mut rig);
+        assert_eq!(run_selection(&mut rig), ["beep", "release"]);
+    }
+
+    #[test]
+    fn a_press_while_turning_back_leaves_the_converted_text_without_the_marker() {
+        let mut rig = live("x gh y", "gh");
+        leaves(&mut rig, &["x  y"]);
+        press_during_read(&rig);
+        assert_eq!(
+            leaves(&mut rig, &["x пр y."]),
+            (
+                acts(&["type 0 .", "LineEnd", "type 1 ", "beep", "release"]),
+                "live_selection_interrupted_while_turning_back"
+            )
+        );
     }
 
     #[test]
@@ -4827,7 +4994,8 @@ mod tests {
             rig.engine.layouts.current.store(EN.0, Ordering::Release);
             drag_again(&mut rig, "gh", "gh");
             rig.worker.screen.texts.lock().unwrap().clear();
-            sound_after_backspace(&mut rig, DIFFERS);
+            let restored = ["type 1 ", "type 0 gh", "LineEnd", "beep", "release"];
+            sound_after_backspace(&mut rig, &restored, DIFFERS);
         }
         assert!(!rig.shared().live_off());
     }

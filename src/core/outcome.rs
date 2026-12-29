@@ -144,7 +144,10 @@ names!(
         LiveNothingRemoved = "live_selection_removed_nothing_visible_blank_restored",
         LiveAmbiguous = "live_selection_result_could_not_be_told",
         LiveVim = "live_selection_vim_command_mode",
-        LiveInterrupted = "live_selection_interrupted_after_backspace",
+        /// A click while turning back: the check mark is erased and nothing else is done.
+        LiveInterrupted = "live_selection_interrupted_while_turning_back",
+        /// Another application or element is in front: nothing is typed there.
+        LiveMoved = "live_selection_focus_moved_after_backspace",
         LiveDiffers = "live_selection_result_differs",
         LiveDisabled = "live_selection_result_differs_twice_method_switched_off",
         /// The "." typed to check the field before turning back may still be in the input.

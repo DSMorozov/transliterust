@@ -44,8 +44,9 @@ use transliterust::worker::{Engine, Front, Job, ReleaseKeys, SCREEN_SETTLE, Shar
 /// How often the taps and the current layout are checked, in case a notification was lost.
 const CHECK_SECONDS: f64 = 1.0;
 
-/// Longest wait on quitting for the clipboard to be put back.
-const QUIT_WAIT: Duration = Duration::from_millis(200);
+/// Longest wait on quitting for the worker: it puts the clipboard back, and before that it
+/// finishes a replacement that has erased something.
+const QUIT_WAIT: Duration = Duration::from_secs(2);
 
 fn close_panel() {
     // SAFETY: no object is passed with the notification.
