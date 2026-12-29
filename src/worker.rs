@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 
+use crate::core::claude_prompt;
 use crate::core::drag;
 use crate::core::field_memory::FieldMemory;
 use crate::core::hotkey::DoubleTap;
@@ -50,6 +51,10 @@ const MAX_AGE: Duration = Duration::from_millis(400);
 /// How long the keys are held for a selection, counted anew before each long step. The tap
 /// caps the whole hold.
 const SELECTION_HOLD: Duration = Duration::from_secs(3);
+/// Ghostty serves its screen text from a cache of half a second (measured: 507 to 532 ms).
+pub const SCREEN_SETTLE: Duration = Duration::from_millis(550);
+/// Longest wait for a screen text that is new enough and the same twice.
+const SCREEN_WAIT: Duration = Duration::from_millis(1200);
 /// Text read on each side of the cursor to see whether anything is selected, in UTF-16 units.
 const CURSOR_PROOF_UNITS: usize = 200;
 /// Pause between two looks at a late copy or paste.
@@ -99,6 +104,8 @@ pub struct Line {
     count_at_press: Option<isize>,
     /// Terminals: the focused element when the latest word was started.
     home: Option<FieldId>,
+    /// When a key, a paste by mouse or our own typing may last have changed the text.
+    changed: Option<Instant>,
 }
 
 /// What is kept for a field that was left.
@@ -432,6 +439,18 @@ impl<L: LayoutProvider> Engine<L> {
         };
         let mut line = self.shared.line();
         let active = settings.enabled && !settings.excluded_apps.contains(&front.id);
+        if matches!(
+            seen,
+            InputEvent::Key { .. } | InputEvent::MouseEdit { .. } | InputEvent::Interrupted
+        ) && !matches!(
+            seen,
+            InputEvent::Key {
+                class: KeyClass::Copy | KeyClass::InputSource,
+                ..
+            }
+        ) {
+            line.changed = Some(Instant::now());
+        }
         // Cmd+C in a terminal leaves the line, the drag and what can be turned back as they are.
         if let InputEvent::Key {
             class: KeyClass::Copy,
@@ -443,6 +462,14 @@ impl<L: LayoutProvider> Engine<L> {
             if line.drag.is_some() {
                 let _ = self.jobs.send(Job::CopyAgain);
             }
+        } else if let InputEvent::Key {
+            class: KeyClass::InputSource,
+            ..
+        } = seen
+            && front.kind == AppKind::Terminal
+        {
+            // The system changes the input source; the line stays as it is.
+            line.acts += 1;
         } else {
             line.apply(seen, front.kind);
         }
@@ -562,7 +589,11 @@ impl<L: LayoutProvider> Engine<L> {
         let job = match class {
             KeyClass::Character if line.typed.starts_word() => Job::Identify(line.serial),
             // An edit, or erasing what was typed before the field was left.
-            KeyClass::Reset | KeyClass::NewLine | KeyClass::Unseen | KeyClass::Copy
+            KeyClass::Reset
+            | KeyClass::NewLine
+            | KeyClass::Unseen
+            | KeyClass::Copy
+            | KeyClass::InputSource
                 if !line.memory.is_empty() =>
             {
                 Job::Forget
@@ -613,6 +644,15 @@ pub trait ReleaseKeys {
     /// Keeps the keys held for `time` from now, within a fixed limit. False if they are no
     /// longer held: nothing may be changed then.
     fn extend(&self, time: Duration) -> bool;
+}
+
+/// Why a line is not known from its start.
+fn unknown(line: &LineSnapshot) -> Rule {
+    if line.switched_away {
+        Rule::SwitchedAway
+    } else {
+        Rule::LineNotKnown
+    }
 }
 
 /// Releases the held keys when the operation ends, however it ends.
@@ -667,6 +707,8 @@ pub struct Worker<L, I, R, S, C, A> {
     pub alert: A,
     pub keys: R,
     pub shared: Arc<Shared>,
+    /// How long after a change the screen text is taken to show it (`SCREEN_SETTLE`).
+    pub screen_settle: Duration,
 }
 
 /// Sends a shortcut only if nothing has happened and the keys are still held, both checked
@@ -976,14 +1018,12 @@ where
             // After a double click, or a click and a drag, the cursor may be anywhere in the
             // line; where the program owns the selection it is never known.
             let to_end = from_drag || (rule.clicks_move_cursor && job.details.get().clicks > 1);
-            // Ctrl+E and Backspaces erase the right text only if the keys are the whole line.
-            if to_end && !job.line.known_from_start {
-                let why = if job.line.switched_away {
-                    Rule::SwitchedAway
-                } else {
-                    Rule::LineNotKnown
-                };
-                return self.refuse(job, why);
+            // Ctrl+E and Backspaces erase the right text only if the keys are the whole line,
+            // or if the screen shows that the line ends with them.
+            let known = job.line.known_from_start;
+            let by_screen = from_drag && rule.screen_text && !known;
+            if to_end && !known && !by_screen {
+                return self.refuse(job, unknown(&job.line));
             }
             // Another tab or split of the terminal has another line.
             if to_end
@@ -994,6 +1034,18 @@ where
                     .is_some_and(|field| field != home)
             {
                 return self.refuse(job, Rule::TypedElsewhere);
+            }
+            if by_screen {
+                if let Err(why) = self.seen_on_screen(job, &selected) {
+                    return match why {
+                        Rule::Changed => job.left(why),
+                        why => self.refuse(job, why),
+                    };
+                }
+                // Keys typed after a click are at the end too: the screen showed it.
+                rule.clicks_move_cursor = false;
+            } else if from_drag && rule.screen_text && self.screen_contradicts(job) {
+                return self.refuse(job, Rule::ScreenTailDiffers);
             }
             let tail =
                 planner::terminal_tail(&job.line, &selected, &converted.text, &job.pair, rule);
@@ -1046,6 +1098,9 @@ where
             self.injector
                 .type_over(erase, &planner::typed_chars(&new, to));
             job.converted();
+            if by_screen {
+                job.left(Rule::ScreenAccepted);
+            }
             let replaced = Replaced {
                 old,
                 new,
@@ -1063,6 +1118,82 @@ where
         if self.put(job, 0, &replaced.new, to) {
             self.finish(job, replaced);
         }
+    }
+
+    /// For a line whose start was never seen: the input field on the screen is one row, ends
+    /// with the remembered keys and holds the selection once. Ctrl+E then goes to the end of
+    /// what was typed, whatever stands before it.
+    fn seen_on_screen(&self, job: &Operation, selected: &str) -> Result<(), Rule> {
+        if job.line.keys.is_empty() {
+            return Err(Rule::NothingTyped);
+        }
+        // Without knowing where the keys went, the screen cannot be told to be theirs.
+        let Some(home) = self.shared.line().home else {
+            return Err(unknown(&job.line));
+        };
+        if self.screen.field(SCREEN_LIMIT) != Some(home) {
+            return Err(Rule::TypedElsewhere);
+        }
+        let typed = planner::typed_text(&job.line.keys, &job.pair).ok_or(Rule::NotInCommand)?;
+        let rows = self.fresh_field(job)?;
+        let [row] = rows.as_slice() else {
+            return Err(Rule::PromptRows);
+        };
+        if !planner::field_ends_with(&rows, &typed) {
+            return Err(Rule::ScreenTailDiffers);
+        }
+        match planner::times_in_field(row, selected) {
+            0 => Err(Rule::NotInCommand),
+            1 => Ok(()),
+            _ => Err(Rule::FoundTwice),
+        }
+    }
+
+    /// Waits until the screen text can show the last change, then until two reads agree on the
+    /// input field. The user's keys stay held.
+    fn fresh_field(&self, job: &Operation) -> Result<Vec<String>, Rule> {
+        let deadline = Instant::now() + SCREEN_WAIT;
+        let mut last = None;
+        loop {
+            if !self.may_go_on(job) {
+                return Err(Rule::Changed);
+            }
+            if self.screen_is_current() {
+                let read = self
+                    .screen
+                    .screen_text(SCREEN_LIMIT)
+                    .and_then(|text| claude_prompt::input_field(&text));
+                if last.as_ref() == Some(&read) {
+                    return read.ok_or(Rule::PromptNotFound);
+                }
+                last = Some(read);
+            }
+            if Instant::now() >= deadline {
+                return Err(Rule::ScreenStale);
+            }
+            thread::sleep(FOLLOW_STEP);
+        }
+    }
+
+    fn screen_is_current(&self) -> bool {
+        let changed = self.shared.line().changed;
+        changed.is_none_or(|at| at.elapsed() >= self.screen_settle)
+    }
+
+    /// A line taken for known, against a screen that costs no waiting: an input field that
+    /// does not end with the typed keys (a dropped file, a cursor that was inside older text,
+    /// an answer to a question).
+    fn screen_contradicts(&self, job: &Operation) -> bool {
+        if !self.screen_is_current() {
+            return false;
+        }
+        let Some(typed) = planner::typed_text(&job.line.keys, &job.pair) else {
+            return false;
+        };
+        self.screen
+            .screen_text(SCREEN_LIMIT)
+            .and_then(|text| claude_prompt::input_field(&text))
+            .is_some_and(|rows| !planner::field_ends_with(&rows, &typed))
     }
 
     /// Accessibility first, then Cmd+C where its "nothing selected" cannot be trusted.
@@ -1430,6 +1561,7 @@ where
             // In a terminal the line stays known with its new content, so that another word of
             // it can be converted.
             let terminal = job.app == AppKind::Terminal && unchanged;
+            line.changed = Some(Instant::now());
             match terminal
                 .then(|| planner::retyped(&job.line.keys, &replaced.old, &replaced.new, &job.pair))
                 .flatten()
@@ -1438,6 +1570,9 @@ where
                     let count = keys.len();
                     line.typed.replace_tail(count, &keys);
                     line.clicks = 0;
+                    if job.details.get().rule == Rule::ScreenAccepted {
+                        line.typed.verified();
+                    }
                 }
                 None => line.typed.lose(),
             }
@@ -1463,6 +1598,7 @@ where
             .map(|&key| KeyStroke { layout: to, ..key })
             .collect();
         let mut line = self.shared.line();
+        line.changed = Some(Instant::now());
         if line.events == job.events {
             line.typed.replace_tail(new.len(), &new);
         } else {
@@ -1582,9 +1718,27 @@ mod tests {
         at: Mutex<AtCursor>,
         selected: Mutex<Probe>,
         editable: Mutex<Option<bool>>,
+        /// The screen texts of the next reads; the last one stays.
+        texts: Mutex<VecDeque<String>>,
+        /// Every read shows something else.
+        flicker: AtomicBool,
     }
 
     impl ScreenReader for Screen {
+        fn screen_text(&self, _limit: Duration) -> Option<String> {
+            static READS: AtomicU32 = AtomicU32::new(0);
+            if self.flicker.load(Ordering::Acquire) {
+                let n = READS.fetch_add(1, Ordering::AcqRel);
+                return Some(claude_screen(&format!("\u{276f}\u{a0}{n}")));
+            }
+            let mut texts = self.texts.lock().unwrap();
+            if texts.len() > 1 {
+                texts.pop_front()
+            } else {
+                texts.front().cloned()
+            }
+        }
+
         fn field(&self, _limit: Duration) -> Option<FieldId> {
             *self.field.lock().unwrap()
         }
@@ -1725,6 +1879,8 @@ mod tests {
                         at: Mutex::default(),
                         selected: Mutex::new(Probe::Empty),
                         editable: Mutex::new(Some(true)),
+                        texts: Mutex::default(),
+                        flicker: AtomicBool::new(false),
                     },
                     clipboard: Board {
                         log: log.clone(),
@@ -1750,6 +1906,7 @@ mod tests {
                         gone: Arc::default(),
                     },
                     shared,
+                    screen_settle: Duration::ZERO,
                 },
                 jobs,
                 log,
@@ -3496,5 +3653,199 @@ mod tests {
                 assert!(!record.to_string().contains("gh"));
             }
         }
+    }
+
+    /// Claude Code's screen with `field` as the rows of its input field.
+    fn claude_screen(field: &str) -> String {
+        let rule = "\u{2500}".repeat(40);
+        format!(
+            "\u{23fa} Done.\n\n{rule}\n{field}\n{rule}\n  \u{23f5}\u{23f5} auto mode on (shift+tab)"
+        )
+    }
+
+    fn on_screen(rig: &Rig, texts: &[&str]) {
+        *rig.worker.screen.texts.lock().unwrap() = texts
+            .iter()
+            .map(|field| claude_screen(&format!("\u{276f}\u{a0}{field}")))
+            .collect();
+    }
+
+    fn at_field(rig: &Rig, element: u64) {
+        *rig.worker.screen.field.lock().unwrap() = Some(FieldId {
+            pid: 1,
+            window: 2,
+            element,
+        });
+    }
+
+    /// Back in Ghostty, so the line is not known; "gh hb" typed there.
+    fn switched() -> Rig {
+        let mut rig = Rig::new();
+        front(&rig, GHOSTTY);
+        at_field(&rig, 7);
+        rig.engine.handle(&InputEvent::FocusChanged, false);
+        rig.typed(&[5, 4, SPACE, 4, 11]);
+        serve(&mut rig);
+        rig
+    }
+
+    /// Drags over `selected` and asks: what was done, and the rule.
+    fn drag_over(rig: &mut Rig, selected: &str) -> (Vec<String>, &'static str) {
+        dragged(rig);
+        program_copies(rig, selected, None);
+        let done = run_selection(rig);
+        (done, record(rig).1[3])
+    }
+
+    const SCREEN_CONVERTED: [&str; 4] = ["LineEnd", "type 2 ри", "select 2", "release"];
+
+    fn refused_on_screen(mut rig: Rig, rule: &str) {
+        let (done, why) = drag_over(&mut rig, "hb");
+        assert_eq!(why, rule);
+        assert_eq!(done, ["beep", "release"], "{rule}");
+    }
+
+    #[test]
+    fn after_a_switch_a_matching_screen_is_enough_and_the_line_is_known_then() {
+        let mut rig = switched();
+        on_screen(&rig, &["older words gh hb"]);
+        let (done, why) = drag_over(&mut rig, "hb");
+        assert_eq!(done, SCREEN_CONVERTED);
+        assert_eq!(why, "accepted_by_screen_text");
+        // Another word of it goes the ordinary way.
+        on_screen(&rig, &["older words gh ри"]);
+        let (done, why) = drag_over(&mut rig, "gh");
+        assert_eq!(done, ["LineEnd", "type 5 пр ри", "select 2", "release"]);
+        assert_eq!(why, "-");
+    }
+
+    #[test]
+    fn a_screen_that_does_not_end_with_the_typed_keys_gives_the_sound() {
+        let differs = "screen_text_does_not_end_with_typed_keys";
+        for field in [
+            "gh hb and more",
+            "gh hb /Users/me/dropped.png",
+            "Try \"fix lint errors\"",
+            "",
+        ] {
+            let rig = switched();
+            on_screen(&rig, &[field]);
+            refused_on_screen(rig, differs);
+        }
+        let rig = switched();
+        on_screen(&rig, &["hb gh hb"]);
+        refused_on_screen(rig, "terminal_text_found_more_than_once");
+    }
+
+    #[test]
+    fn a_screen_without_one_row_field_gives_the_sound() {
+        let several = "screen_prompt_field_has_several_rows";
+        // Wrapped, a second line, and an empty second line look alike.
+        for field in ["older\n  gh hb", "gh\n  hb", "gh hb\n"] {
+            let rig = switched();
+            on_screen(&rig, &[field]);
+            refused_on_screen(rig, several);
+        }
+        let absent = "screen_prompt_field_not_found";
+        for screen in ["% gh hb", "\u{276f} 1. gh hb\n──────────────"] {
+            let rig = switched();
+            *rig.worker.screen.texts.lock().unwrap() = [screen.to_string()].into();
+            refused_on_screen(rig, absent);
+        }
+        // Nothing can be read at all.
+        refused_on_screen(switched(), absent);
+        // The keys went into another tab.
+        let rig = switched();
+        on_screen(&rig, &["gh hb"]);
+        at_field(&rig, 8);
+        refused_on_screen(rig, "terminal_typed_in_another_field");
+    }
+
+    #[test]
+    fn a_cyrillic_word_is_found_on_the_screen() {
+        let mut rig = Rig::new();
+        front(&rig, GHOSTTY);
+        at_field(&rig, 7);
+        rig.engine.handle(&InputEvent::FocusChanged, false);
+        rig.engine.layouts.current.store(RU.0, Ordering::Release);
+        rig.typed(&[4, 11]);
+        serve(&mut rig);
+        on_screen(&rig, &["слово ри"]);
+        let (done, why) = drag_over(&mut rig, "ри");
+        assert_eq!(done, ["LineEnd", "type 2 hb", "select 1", "release"]);
+        assert_eq!(why, "accepted_by_screen_text");
+    }
+
+    #[test]
+    fn the_screen_is_waited_for_until_it_is_fresh_and_steady() {
+        let settle = Duration::from_millis(60);
+        let mut rig = switched();
+        rig.worker.screen_settle = settle;
+        let started = Instant::now();
+        rig.typed(&[SPACE]);
+        on_screen(&rig, &["gh h", "gh hb"]);
+        assert_eq!(drag_over(&mut rig, "hb").1, "accepted_by_screen_text");
+        assert!(started.elapsed() >= settle);
+
+        let mut rig = switched();
+        rig.worker.screen.flicker.store(true, Ordering::Release);
+        let started = Instant::now();
+        assert_eq!(drag_over(&mut rig, "hb").1, "screen_text_not_fresh_in_time");
+        assert!(started.elapsed() >= SCREEN_WAIT);
+        assert!(started.elapsed() < MAX_HOLD_FOR_TESTS);
+    }
+
+    const MAX_HOLD_FOR_TESTS: Duration = Duration::from_secs(3);
+
+    /// A line that is taken for known is still not erased against what the screen shows.
+    #[test]
+    fn a_known_line_is_checked_against_a_screen_that_is_there() {
+        let differs = "screen_text_does_not_end_with_typed_keys";
+        for field in [
+            // A file was dropped into the field.
+            "gh hbgh bh /tmp/shot.png",
+            // The cursor was inside older text.
+            "gh hbgh bh older text",
+            // A digit answered a question and is not in the field.
+            "hbgh bh",
+        ] {
+            let mut rig = prompt(GHOSTTY);
+            on_screen(&rig, &[field]);
+            assert_eq!(drag_hb_once(&mut rig).1, differs, "{field}");
+        }
+        // Matching, wrapped, or not Claude Code: as before.
+        for field in ["gh hbgh bh", "gh hbgh\n  bh"] {
+            let mut rig = prompt(GHOSTTY);
+            on_screen(&rig, &[field]);
+            let (done, why) = drag_hb_once(&mut rig);
+            let typed_over = ["LineEnd", "type 2 ир", "select 2", "release"];
+            assert_eq!((done, why), (vec_of(&typed_over), "-"), "{field}");
+        }
+        // Not fresh yet: no waiting, no check.
+        let mut rig = prompt(GHOSTTY);
+        rig.worker.screen_settle = Duration::from_secs(60);
+        on_screen(&rig, &["something else"]);
+        assert_eq!(drag_hb_once(&mut rig).1, "-");
+    }
+
+    fn vec_of(words: &[&str]) -> Vec<String> {
+        words.iter().map(ToString::to_string).collect()
+    }
+
+    /// Types " bh" after `rig`'s line and drags over it.
+    fn drag_hb_once(rig: &mut Rig) -> (Vec<String>, &'static str) {
+        rig.typed(&[SPACE, 11, 4]);
+        drag_over(rig, "bh")
+    }
+
+    #[test]
+    fn the_input_source_shortcut_keeps_the_line() {
+        let mut rig = prompt(GHOSTTY);
+        key_event(&mut rig, SPACE, KeyClass::InputSource);
+        rig.typed(&[SPACE, 4, 11]);
+        key_event(&mut rig, SPACE, KeyClass::InputSource);
+        let line = rig.shared().line().typed.snapshot();
+        assert!(line.known_from_start);
+        assert_eq!(line.keys.len(), 10);
     }
 }

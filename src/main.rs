@@ -38,7 +38,7 @@ use transliterust::platform::macos::settings_store::DefaultsStore;
 use transliterust::platform::macos::status_item::{CLOSE_PANEL, MenuBar};
 use transliterust::platform::macos::{app_kind, autostart, ffi};
 use transliterust::platform::{Alert, AppControl, LayoutProvider, SettingsStore};
-use transliterust::worker::{Engine, Front, Job, ReleaseKeys, Shared, Worker};
+use transliterust::worker::{Engine, Front, Job, ReleaseKeys, SCREEN_SETTLE, Shared, Worker};
 
 /// How often the taps and the current layout are checked, in case a notification was lost.
 const CHECK_SECONDS: f64 = 1.0;
@@ -382,6 +382,7 @@ fn main() {
         alert: Beep,
         keys: current_tap.clone(),
         shared: shared.clone(),
+        screen_settle: SCREEN_SETTLE,
     };
     if let Err(error) = thread::Builder::new()
         .name("worker".into())

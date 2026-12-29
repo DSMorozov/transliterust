@@ -131,6 +131,12 @@ names!(
         LineNotKnown = "terminal_line_not_typed_from_its_start",
         SwitchedAway = "terminal_line_continued_after_switching_application",
         TypedElsewhere = "terminal_typed_in_another_field",
+        /// Converted, although the line is not known from its start: the screen showed it.
+        ScreenAccepted = "accepted_by_screen_text",
+        PromptNotFound = "screen_prompt_field_not_found",
+        PromptRows = "screen_prompt_field_has_several_rows",
+        ScreenTailDiffers = "screen_text_does_not_end_with_typed_keys",
+        ScreenStale = "screen_text_not_fresh_in_time",
         TooShort = "drag_selection_too_short",
         DoubleClick = "terminal_double_click_selection_not_readable",
         NoMemoryHere = "no_field_memory_in_this_application",
