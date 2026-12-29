@@ -22,7 +22,7 @@ use objc2_app_kit::{
 use objc2_core_foundation::{CFRunLoop, CFRunLoopRunResult, kCFRunLoopDefaultMode};
 use objc2_foundation::{NSArray, NSData, NSObject, NSString};
 
-use crate::core::types::{Chord, Copied, Pasted, Probe};
+use crate::core::types::{Chord, Copied, CopyMiss, Pasted, Probe};
 use crate::platform::macos::selection::MAX_SELECTION_UNITS;
 use crate::platform::{Clipboard, Injector};
 
@@ -162,6 +162,11 @@ impl Clipboard for MacClipboard {
         let answer = |probe| Copied {
             probe,
             from_empty_selection: None,
+            miss: None,
+        };
+        let missed = |miss| Copied {
+            miss: Some(miss),
+            ..answer(Probe::Empty)
         };
         autoreleasepool(|_| {
             let pasteboard = self.pasteboard();
@@ -187,7 +192,7 @@ impl Clipboard for MacClipboard {
             loop {
                 // A secret is not even read.
                 if pasteboard.changeCount() != before && has_type(&pasteboard, &SECRET_TYPES) {
-                    return answer(Probe::Empty);
+                    return missed(CopyMiss::Concealed);
                 }
                 // The count rises before the text is there.
                 if pasteboard.changeCount() != before {
@@ -213,7 +218,7 @@ impl Clipboard for MacClipboard {
                 return answer(Probe::Empty);
             }
             if has_type(&pasteboard, &[FILE_TYPE]) || is_spreadsheet(&pasteboard) {
-                return answer(Probe::Empty);
+                return missed(CopyMiss::NotText);
             }
             let from_empty_selection = pasteboard
                 .dataForType(&NSString::from_str(WEB_DATA_TYPE))
@@ -226,6 +231,7 @@ impl Clipboard for MacClipboard {
             Copied {
                 probe,
                 from_empty_selection,
+                miss: None,
             }
         })
     }

@@ -169,6 +169,29 @@ pub fn typed_chars(text: &str, to: &LayoutMap) -> Vec<OutChar> {
         .collect()
 }
 
+/// Times `selected` stands in the typed line.
+pub fn occurrences(line: &LineSnapshot, selected: &str, pair: &LayoutPair) -> usize {
+    let typed: String = line
+        .keys
+        .iter()
+        .filter_map(|key| {
+            pair.render(std::slice::from_ref(key), key.layout)
+                .chars()
+                .next()
+        })
+        .collect();
+    let wanted = selected.chars().count();
+    if wanted == 0 {
+        return 0;
+    }
+    let typed: Vec<char> = typed.chars().collect();
+    let selected: Vec<char> = selected.chars().collect();
+    typed
+        .windows(wanted)
+        .filter(|window| *window == selected.as_slice())
+        .count()
+}
+
 /// A terminal selection is visual only: it can be replaced only if it stands exactly once in
 /// the line being typed. Returns the end of the line from the selection on, before and after.
 pub fn terminal_tail(
@@ -621,6 +644,7 @@ mod tests {
         Copied {
             probe: Probe::Text(text.into()),
             from_empty_selection: note,
+            miss: None,
         }
     }
 

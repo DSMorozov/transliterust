@@ -126,6 +126,17 @@ pub struct Copied {
     /// Set by editors of the VS Code family only: whether the copy was made with nothing
     /// selected (they then copy the whole line).
     pub from_empty_selection: Option<bool>,
+    /// Why `probe` is `Empty` although something may have been copied.
+    pub miss: Option<CopyMiss>,
+}
+
+/// Content of a copy that does not count as selected text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyMiss {
+    /// Passwords and other content marked as not to be reused.
+    Concealed,
+    /// A file or spreadsheet cells.
+    NotText,
 }
 
 /// How a paste ended.

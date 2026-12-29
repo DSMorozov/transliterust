@@ -14,6 +14,7 @@
 //! selected, it is converted if the same field has it right before the cursor. The field is
 //! identified by the worker when a word starts.
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -27,12 +28,13 @@ use arc_swap::ArcSwap;
 use crate::core::field_memory::FieldMemory;
 use crate::core::hotkey::DoubleTap;
 use crate::core::layout_map::{LayoutMap, LayoutPair};
+use crate::core::outcome::{Ax, Details, Outcome, Path, Read, Record, Rule};
 use crate::core::planner;
 use crate::core::settings::Settings;
 use crate::core::typed_line::TypedLine;
 use crate::core::types::{
-    AppKind, AtCursor, Chord, EditState, FieldId, InputEvent, KeyClass, KeyStroke, LayoutId,
-    LineSnapshot, OutChar, Pasted, Plan, Probe,
+    AppKind, AtCursor, Chord, CopyMiss, EditState, FieldId, InputEvent, KeyClass, KeyStroke,
+    LayoutId, LineSnapshot, OutChar, Pasted, Plan, Probe,
 };
 use crate::platform::macos::app_kind;
 use crate::platform::{Alert, Clipboard, Injector, LayoutProvider, ScreenReader, SelectionReader};
@@ -76,6 +78,8 @@ pub struct Line {
     /// Counts the times the line was ended, so that a late identification is not applied to
     /// another line.
     serial: u64,
+    /// Mouse buttons pressed since the last key.
+    clicks: u32,
     /// Counts keys, clicks and changes of application, after which the clipboard may have been
     /// changed by the user.
     acts: u64,
@@ -111,6 +115,11 @@ impl Line {
             } => self.park(),
             // Keys were possibly missed, or must not be kept.
             InputEvent::Interrupted => self.memory.clear(),
+            _ => {}
+        }
+        match event {
+            InputEvent::MouseDown { .. } => self.clicks = self.clicks.saturating_add(1),
+            InputEvent::Key { .. } => self.clicks = 0,
             _ => {}
         }
         // Everything but the Shift of the trigger itself.
@@ -173,12 +182,28 @@ impl Line {
     }
 }
 
+/// Where the record of each trigger goes: the system log, or a test.
+pub struct Journal(pub Box<dyn Fn(&Record) + Send + Sync>);
+
+impl Default for Journal {
+    fn default() -> Self {
+        Self(Box::new(|record| log::info!("{record}")))
+    }
+}
+
+impl std::fmt::Debug for Journal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Journal")
+    }
+}
+
 /// State shared by the main thread, the tap thread and the worker.
 #[derive(Debug, Default)]
 pub struct Shared {
     pub settings: ArcSwap<Settings>,
     pub front: ArcSwap<Front>,
     pub panel_shown: AtomicBool,
+    pub journal: Journal,
     busy: AtomicBool,
     /// `Line::acts` when the clipboard was last used.
     clipboard_acts: AtomicU64,
@@ -242,6 +267,47 @@ pub struct Operation {
     current: LayoutId,
     task: Task,
     started: Instant,
+    /// The record of this trigger, filled in as the operation goes.
+    details: Cell<Details>,
+}
+
+impl Operation {
+    fn note(&self, change: impl FnOnce(&mut Details)) {
+        let mut details = self.details.get();
+        change(&mut details);
+        self.details.set(details);
+    }
+
+    /// Nothing is changed, because of `rule`.
+    fn left(&self, rule: Rule) {
+        self.note(|d| d.rule = rule);
+    }
+
+    fn converted(&self) {
+        self.note(|d| {
+            d.outcome = Outcome::Converted;
+            d.rule = Rule::None;
+        });
+    }
+}
+
+/// Writes the record when the operation ends, however it ends.
+struct Report<'a> {
+    job: &'a Operation,
+    shared: &'a Shared,
+}
+
+impl Drop for Report<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.job.left(Rule::Failed);
+        }
+        self.job.note(|d| d.elapsed = self.job.started.elapsed());
+        (self.shared.journal.0)(&Record {
+            app: self.job.app_id.clone(),
+            details: self.job.details.get(),
+        });
+    }
 }
 
 #[derive(Debug)]
@@ -317,35 +383,66 @@ impl<L: LayoutProvider> Engine<L> {
         {
             self.follow(seen, &line);
         }
-        if !fired || replayed {
+        if !fired {
             return false;
         }
-        if !settings.enabled
-            || self.shared.panel_shown.load(Ordering::Acquire)
-            || settings.excluded_apps.contains(&front.id)
-            || self.shared.busy.load(Ordering::Acquire)
-        {
-            return false;
+        let started = Instant::now();
+        let mut details = Details {
+            kind: front.kind,
+            typed: line.typed.snapshot().keys.len(),
+            clicks: line.clicks,
+            ..Details::default()
+        };
+        let ignored = |mut details: Details, rule| {
+            details.outcome = Outcome::Ignored;
+            details.rule = rule;
+            details.elapsed = started.elapsed();
+            (self.shared.journal.0)(&Record {
+                app: front.id.clone(),
+                details,
+            });
+            false
+        };
+        let refused = if replayed {
+            Some(Rule::Replayed)
+        } else if !settings.enabled {
+            Some(Rule::Disabled)
+        } else if self.shared.panel_shown.load(Ordering::Acquire) {
+            Some(Rule::PanelShown)
+        } else if settings.excluded_apps.contains(&front.id) {
+            Some(Rule::ExcludedApp)
+        } else if self.shared.busy.load(Ordering::Acquire) {
+            Some(Rule::Busy)
+        } else {
+            None
+        };
+        if let Some(rule) = refused {
+            return ignored(details, rule);
         }
         if (self.secure_input)() {
             line.apply(&InputEvent::Interrupted, front.kind);
-            return false;
+            return ignored(details, Rule::SecureInput);
         }
         let current = self.layouts.current();
         let Some(pair) = self.layouts.pair() else {
-            return false;
+            return ignored(details, Rule::NoPair);
         };
         let snapshot = line.typed.snapshot();
         let replaced = line.replaced.as_ref().filter(|(at, _)| *at == line.events);
         let task = if let Some((_, replaced)) = replaced {
+            details.path = Path::TurnBack;
             Task::TurnBack(replaced.clone())
         } else if snapshot.state != EditState::Typed {
             // Something happened that may have selected text.
+            details.path = Path::Selection;
             Task::Selection
-        } else if !snapshot.last_word().is_empty() && pair.get(current).is_some() {
-            Task::LastWord
+        } else if snapshot.last_word().is_empty() {
+            return ignored(details, Rule::NothingRemembered);
+        } else if pair.get(current).is_none() {
+            return ignored(details, Rule::OutsidePair);
         } else {
-            return false;
+            details.path = Path::LastWord;
+            Task::LastWord
         };
         self.shared.busy.store(true, Ordering::Release);
         let job = Job::Operation(Box::new(Operation {
@@ -356,11 +453,13 @@ impl<L: LayoutProvider> Engine<L> {
             pair,
             current,
             task,
-            started: Instant::now(),
+            started,
+            details: Cell::new(details),
         }));
         let sent = self.jobs.send(job).is_ok();
         if !sent {
             self.shared.busy.store(false, Ordering::Release);
+            return ignored(details, Rule::NotStarted);
         }
         sent
     }
@@ -611,6 +710,11 @@ where
     }
 
     fn operate(&self, job: &Operation) {
+        // Dropped after the keys are released.
+        let _report = Report {
+            job,
+            shared: &self.shared,
+        };
         let _finish = Finish {
             keys: &self.keys,
             shared: &self.shared,
@@ -624,7 +728,7 @@ where
                 .as_ref()
                 .map(|wait| wait.since.elapsed() < planner::PASTE_GRACE);
             match young {
-                Some(true) => return self.refuse(),
+                Some(true) => return self.refuse(job, Rule::PasteAwaited),
                 Some(false) => {
                     self.clipboard.end_paste_wait();
                     *self.shared.awaited() = None;
@@ -649,17 +753,22 @@ where
         }
         // A click, a switch of application or missed keys since the trigger, or a worker
         // that was delayed.
-        if !self.unchanged(job) || job.started.elapsed() > MAX_AGE {
-            return;
+        if !self.unchanged(job) {
+            return job.left(Rule::Changed);
+        }
+        if job.started.elapsed() > MAX_AGE {
+            return job.left(Rule::Delayed);
         }
         let Plan::TypeOver { erase, out, to } = plan else {
-            return;
+            let typed_word = planner::plan(&job.line, job.app, Probe::NotAsked, &job.pair);
+            return job.left(if typed_word == Plan::Nothing {
+                Rule::NoPlan
+            } else {
+                Rule::ScreenDiffers
+            });
         };
         self.injector.type_over(erase, &out);
-        log::info!(
-            "replaced {erase} characters in {:.1} ms",
-            job.started.elapsed().as_secs_f64() * 1000.0
-        );
+        job.converted();
         self.record(job, to);
         self.switch(to);
     }
@@ -672,51 +781,76 @@ where
 
     fn selection(&self, job: &Operation) {
         // A delayed worker does not even send Cmd+C.
-        if job.started.elapsed() > MAX_AGE || !self.may_go_on(job) {
-            return;
+        if job.started.elapsed() > MAX_AGE {
+            return job.left(Rule::Delayed);
+        }
+        if !self.may_go_on(job) {
+            return job.left(Rule::Changed);
         }
         if app_kind::never_copies(&job.app_id) {
-            return;
+            return job.left(Rule::NeverCopy);
         }
         let selected = match self.read_selection(job) {
             Probe::Text(text) => text,
             // Too long, not text, possibly only the current line, or the clipboard may not be
             // used.
-            Probe::Unavailable => return self.refuse(),
-            Probe::Empty => return self.recall(job),
-            Probe::NotAsked => return,
+            Probe::Unavailable => return self.refuse(job, Rule::Unreadable),
+            Probe::Empty => {
+                job.left(Rule::NoSelection);
+                return self.recall(job);
+            }
+            Probe::NotAsked => return job.left(Rule::Changed),
         };
+        job.note(|d| d.selected = selected.chars().count());
         let Some(converted) = job.pair.convert_text(&selected, job.current) else {
-            return;
+            return job.left(Rule::NothingToConvert);
         };
         let Some(to) = job.pair.get(converted.to) else {
-            return;
+            return job.left(Rule::NoPair);
         };
         if job.app == AppKind::Terminal {
+            let matches = planner::occurrences(&job.line, &selected, &job.pair);
+            job.note(|d| d.matches = matches);
             let Some(rule) = planner::terminal_replaces(&job.app_id) else {
-                return self.refuse();
+                return self.refuse(job, Rule::NoTerminalRule);
             };
             let tail =
                 planner::terminal_tail(&job.line, &selected, &converted.text, &job.pair, rule);
             let Some((old, new)) = tail else {
-                return self.refuse();
+                let why = if job.line.keys.is_empty() {
+                    Rule::NothingTyped
+                } else if matches == 0 {
+                    Rule::NotInCommand
+                } else if matches > 1 {
+                    Rule::FoundTwice
+                } else if rule.clicks_move_cursor && job.line.cursor_unsure {
+                    Rule::Clicks
+                } else {
+                    // A key of the line has no character in the pair.
+                    Rule::NotInCommand
+                };
+                return self.refuse(job, why);
             };
             if rule.screen_checked {
                 let at = self
                     .screen
                     .around_cursor(TERMINAL_SCREEN_UNITS, SCREEN_LIMIT);
-                if !at.selected || !planner::ends_the_screen(&old, &selected, at.after.as_deref()) {
-                    return self.refuse();
+                if !at.selected {
+                    return self.refuse(job, Rule::NoRange);
+                }
+                if !planner::ends_the_screen(&old, &selected, at.after.as_deref()) {
+                    return self.refuse(job, Rule::AfterDiffers);
                 }
             }
             let Some(erase) = planner::backspaces(&old) else {
-                return self.refuse();
+                return self.refuse(job, Rule::Uncountable);
             };
             if !self.may_go_on(job) {
-                return;
+                return job.left(Rule::Changed);
             }
             self.injector
                 .type_over(erase, &planner::typed_chars(&new, to));
+            job.converted();
             let replaced = Replaced {
                 old,
                 new,
@@ -740,15 +874,37 @@ where
     /// `NotAsked`: nothing may be done any more.
     fn read_selection(&self, job: &Operation) -> Probe {
         let vscode = app_kind::is_vscode_family(&job.app_id);
+        let asked = Instant::now();
         let answer = self.screen.read(SCREEN_LIMIT);
+        let ax = match &answer {
+            Probe::Text(_) => Ax::Selected,
+            Probe::Empty => Ax::Empty,
+            _ if asked.elapsed() >= SCREEN_LIMIT => Ax::TimedOut,
+            Probe::Unavailable => Ax::Failed,
+            Probe::NotAsked => Ax::NotAsked,
+        };
+        job.note(|d| d.ax = ax);
+        let found = |read| job.note(|d| d.read = read);
         match answer {
             // In the VS Code family only the copy tells where the selection is.
-            Probe::Text(text) if !vscode => return Probe::Text(text),
-            Probe::Empty if app_kind::trusts_empty_selection(&job.app_id) => return Probe::Empty,
+            Probe::Text(text) if !vscode => {
+                found(Read::Accessibility);
+                return Probe::Text(text);
+            }
+            Probe::Empty if app_kind::trusts_empty_selection(&job.app_id) => {
+                found(Read::TrustedEmpty);
+                return Probe::Empty;
+            }
             // Writer shares its identifier with Calc: a selection may not be reported.
-            _ if job.app_id == "org.libreoffice.script" => return Probe::Unavailable,
+            _ if job.app_id == "org.libreoffice.script" => {
+                found(Read::Spreadsheet);
+                return Probe::Unavailable;
+            }
             // A clicked cell is not selected text.
-            _ if app_kind::is_spreadsheet(&job.app_id) => return Probe::Empty,
+            _ if app_kind::is_spreadsheet(&job.app_id) => {
+                found(Read::Spreadsheet);
+                return Probe::Empty;
+            }
             _ => {}
         }
         let at = if vscode || job.app == AppKind::Terminal {
@@ -757,9 +913,11 @@ where
             self.screen.around_cursor(CURSOR_PROOF_UNITS, SCREEN_LIMIT)
         };
         if planner::cursor_without_selection(&at) {
+            found(Read::CursorProof);
             return Probe::Empty;
         }
         if !self.may_go_on(job) {
+            found(Read::NotSent);
             return Probe::NotAsked;
         }
         let acts = self.shared.line().acts;
@@ -770,22 +928,41 @@ where
             go_on: &go_on,
             erase: 0,
         });
-        planner::selected_text(
+        let (miss, note) = (copied.miss, copied.from_empty_selection);
+        let had_text = matches!(copied.probe, Probe::Text(_));
+        let probe = planner::selected_text(
             copied,
             planner::CopyFacts {
                 vscode,
                 copies_only_selections: app_kind::copies_nothing_without_selection(&job.app_id),
                 selected: at.selected,
             },
-        )
+        );
+        found(match (&probe, miss) {
+            (_, Some(CopyMiss::Concealed)) => Read::Concealed,
+            (_, Some(CopyMiss::NotText)) => Read::NotText,
+            (Probe::Text(_), _) => Read::Copy,
+            (Probe::NotAsked, _) => Read::NotSent,
+            (Probe::Empty, _) if note == Some(true) => Read::EditorNoteEmpty,
+            (Probe::Empty, _) if had_text => Read::BlankCopy,
+            (Probe::Empty, _) => Read::CopyNothing,
+            (Probe::Unavailable, _) if had_text && vscode => Read::NoEditorNote,
+            (Probe::Unavailable, _) if had_text => Read::NotOnAllowList,
+            (Probe::Unavailable, _) => Read::CopyUnusable,
+        });
+        probe
     }
 
     fn turn_back(&self, job: &Operation, last: &Replaced) {
-        if job.started.elapsed() > MAX_AGE || !self.may_go_on(job) {
-            return;
+        if job.started.elapsed() > MAX_AGE {
+            return job.left(Rule::Delayed);
         }
+        if !self.may_go_on(job) {
+            return job.left(Rule::Changed);
+        }
+        job.note(|d| d.selected = last.new.chars().count());
         let Some(to) = job.pair.get(last.from) else {
-            return;
+            return job.left(Rule::NoPair);
         };
         let at = if planner::reads_screen(job.app) {
             let units = last.new.encode_utf16().count();
@@ -795,7 +972,7 @@ where
         };
         let code_editor = app_kind::is_code_editor(&job.app_id);
         let Some(erase) = planner::turn_back(&last.new, job.app, code_editor, &at) else {
-            return;
+            return job.left(Rule::TurnBackUnverified);
         };
         self.swap_back(job, last, erase, to);
     }
@@ -815,45 +992,59 @@ where
     /// Nothing is selected: converts what was typed in this field before it was left, if it
     /// still stands before the cursor. In every other case nothing is changed.
     fn recall(&self, job: &Operation) {
-        if !app_kind::keeps_memory(&job.app_id) || self.shared.line().memory.is_empty() {
-            return;
+        if !app_kind::keeps_memory(&job.app_id) {
+            return job.left(Rule::NoMemoryHere);
+        }
+        if self.shared.line().memory.is_empty() {
+            return job.left(Rule::MemoryEmpty);
         }
         let Some(field) = self.screen.field(SCREEN_LIMIT) else {
-            return;
+            return job.left(Rule::FieldUnknown);
         };
         let remembered = self.shared.line().memory.get(field, Instant::now());
         match remembered {
-            Some(Remembered::Word(line)) => self.recall_word(job, field, &line),
+            Some(Remembered::Word(line)) => {
+                job.note(|d| d.path = Path::RememberedWord);
+                self.recall_word(job, field, &line);
+            }
             Some(Remembered::Replaced(last)) => {
+                job.note(|d| d.path = Path::RememberedSelection);
                 let (Some(to), Some(erase)) =
                     (job.pair.get(last.from), planner::backspaces(&last.new))
                 else {
-                    return;
+                    return job.left(Rule::Uncountable);
                 };
-                if self.stands_before_cursor(job, &last.new) && self.may_go_on(job) {
-                    self.shared.line().memory.remove(field);
-                    self.swap_back(job, &last, erase, to);
+                if !self.stands_before_cursor(job, &last.new) {
+                    return job.left(Rule::NotBeforeCursor);
                 }
+                if !self.may_go_on(job) {
+                    return job.left(Rule::Changed);
+                }
+                self.shared.line().memory.remove(field);
+                self.swap_back(job, &last, erase, to);
             }
-            None => {}
+            None => job.left(Rule::OtherField),
         }
     }
 
     fn recall_word(&self, job: &Operation, field: FieldId, line: &LineSnapshot) {
         let plan = planner::plan(line, job.app, Probe::NotAsked, &job.pair);
         let Plan::TypeOver { erase, out, to } = plan else {
-            return;
+            return job.left(Rule::NoPlan);
         };
         let word = line.last_word();
         let shown: String = word
             .iter()
             .map(|key| job.pair.render(std::slice::from_ref(key), key.layout))
             .collect();
-        if !self.stands_before_cursor(job, &shown) || !self.may_go_on(job) {
-            return;
+        if !self.stands_before_cursor(job, &shown) {
+            return job.left(Rule::NotBeforeCursor);
+        }
+        if !self.may_go_on(job) {
+            return job.left(Rule::Changed);
         }
         self.injector.type_over(erase, &out);
-        log::info!("replaced {erase} characters of a field that was left");
+        job.converted();
         {
             let mut line = self.shared.line();
             line.memory.remove(field);
@@ -878,17 +1069,21 @@ where
     /// Erases `erase` characters and puts `text` in place of them or of the selection, typed
     /// or pasted. True if it was done.
     fn put(&self, job: &Operation, erase: usize, text: &str, to: &LayoutMap) -> bool {
+        let stop = |rule| {
+            job.left(rule);
+            false
+        };
         if !self.may_go_on(job) {
-            return false;
+            return stop(Rule::Changed);
         }
         let editable = self.screen.editable(SCREEN_LIMIT);
         // Text selected where nothing can be edited: letters would be taken as commands.
         if editable == Some(false) {
-            self.refuse();
+            self.refuse(job, Rule::NotEditable);
             return false;
         }
         if !self.may_go_on(job) {
-            return false;
+            return stop(Rule::Changed);
         }
         let can_type = editable == Some(true);
         match planner::insert(text.to_owned(), job.app, to, can_type) {
@@ -904,7 +1099,7 @@ where
                 };
                 match self.clipboard.paste(&text, &injector) {
                     Pasted::Done => {}
-                    Pasted::Cancelled => return false,
+                    Pasted::Cancelled => return stop(Rule::PasteCancelled),
                     Pasted::NoClipboard
                         if can_type && planner::can_be_typed(&text) && self.may_go_on(job) =>
                     {
@@ -912,13 +1107,12 @@ where
                             .type_over(erase, &planner::typed_chars(&text, to));
                     }
                     Pasted::NoClipboard => {
-                        self.refuse();
+                        self.refuse(job, Rule::ClipboardUnusable);
                         return false;
                     }
                     Pasted::NotFetched => {
-                        log::warn!("the application did not take the pasted text");
                         self.shared.forget();
-                        self.alert.beep();
+                        self.refuse(job, Rule::PasteNotTaken);
                         let field = self.screen.field(SCREEN_LIMIT);
                         let acts = self.shared.line().acts;
                         *self.shared.awaited() = Some(Awaited {
@@ -932,8 +1126,9 @@ where
                     }
                 }
             }
-            Plan::Nothing | Plan::Refuse => return false,
+            Plan::Nothing | Plan::Refuse => return stop(Rule::NoPlan),
         }
+        job.converted();
         true
     }
 
@@ -948,17 +1143,17 @@ where
         self.keys.extend(SELECTION_HOLD) && self.unchanged(job)
     }
 
-    fn refuse(&self) {
-        log::info!("the selection cannot be replaced");
+    /// Nothing is changed and the sound is given.
+    fn refuse(&self, job: &Operation, rule: Rule) {
+        job.note(|d| {
+            d.outcome = Outcome::Refused;
+            d.rule = rule;
+        });
         self.alert.beep();
     }
 
     /// Remembers the replaced selection as the unit to turn back, then switches the layout.
     fn finish(&self, job: &Operation, replaced: Replaced) {
-        log::info!(
-            "replaced a selection in {:.1} ms",
-            job.started.elapsed().as_secs_f64() * 1000.0
-        );
         let to = replaced.to;
         let field = app_kind::keeps_memory(&job.app_id)
             .then(|| self.screen.field(SCREEN_LIMIT))
@@ -1167,6 +1362,7 @@ mod tests {
                 return Copied {
                     probe: Probe::NotAsked,
                     from_empty_selection: None,
+                    miss: None,
                 };
             }
             self.copy.lock().unwrap().clone()
@@ -1200,6 +1396,7 @@ mod tests {
         worker: Worker<Layouts, Typist, Keys, Screen, Board, Beeps>,
         jobs: Receiver<Job>,
         log: Log,
+        records: Arc<Mutex<Vec<Record>>>,
         time: u64,
     }
 
@@ -1215,7 +1412,14 @@ mod tests {
                 stuck: Arc::default(),
                 log: log.clone(),
             };
-            let shared = Arc::new(Shared::default());
+            let records = Arc::<Mutex<Vec<Record>>>::default();
+            let journal = records.clone();
+            let shared = Arc::new(Shared {
+                journal: Journal(Box::new(move |record| {
+                    journal.lock().unwrap().push(record.clone());
+                })),
+                ..Shared::default()
+            });
             let (sender, jobs) = mpsc::channel();
             Self {
                 engine: Engine::new(layouts.clone(), secure, shared.clone(), sender),
@@ -1236,6 +1440,7 @@ mod tests {
                         copy: Mutex::new(Copied {
                             probe: Probe::Empty,
                             from_empty_selection: None,
+                            miss: None,
                         }),
                         pasted: Mutex::new(Pasted::Done),
                         slow: Mutex::default(),
@@ -1251,6 +1456,7 @@ mod tests {
                 },
                 jobs,
                 log,
+                records,
                 time: 0,
             }
         }
@@ -1501,6 +1707,7 @@ mod tests {
         *rig.worker.clipboard.copy.lock().unwrap() = Copied {
             probe,
             from_empty_selection: note,
+            miss: None,
         };
     }
 
@@ -2256,5 +2463,174 @@ mod tests {
         key_of(&mut rig, KeyClass::Unseen);
         click(&mut rig);
         assert_eq!(run_selection(&mut rig), sound);
+    }
+
+    /// The one record since the last call: path, read, outcome and rule.
+    fn record(rig: &Rig) -> (Record, [&'static str; 4]) {
+        let mut records = rig.records.lock().unwrap();
+        assert_eq!(records.len(), 1, "one line per trigger: {records:?}");
+        let record = records.pop().unwrap();
+        let d = record.details;
+        let names = [
+            d.path.name(),
+            d.read.name(),
+            d.outcome.name(),
+            d.rule.name(),
+        ];
+        (record, names)
+    }
+
+    fn ignored(rig: &mut Rig, rule: &str) {
+        assert!(!rig.trigger());
+        assert_eq!(record(rig).1, ["none", "not_read", "ignored", rule]);
+    }
+
+    #[test]
+    fn every_early_return_is_recorded_once() {
+        let mut rig = Rig::new();
+        rig.typed(&[SPACE]);
+        ignored(&mut rig, "nothing_remembered");
+        rig.typed(&[5]);
+        rig.shared().panel_shown.store(true, Ordering::Release);
+        ignored(&mut rig, "panel_open");
+        rig.shared().panel_shown.store(false, Ordering::Release);
+        for (settings, rule) in [
+            (
+                Settings {
+                    enabled: false,
+                    ..Settings::default()
+                },
+                "switched_off",
+            ),
+            (
+                Settings {
+                    excluded_apps: vec![String::new()],
+                    ..Settings::default()
+                },
+                "excluded_application",
+            ),
+        ] {
+            rig.shared().settings.store(Arc::new(settings));
+            ignored(&mut rig, rule);
+        }
+        rig.shared().settings.store(Arc::default());
+        rig.engine.layouts.current.store(OTHER.0, Ordering::Release);
+        ignored(&mut rig, "layout_outside_pair");
+        rig.engine.layouts.current.store(EN.0, Ordering::Release);
+        rig.double_shift(true);
+        assert_eq!(record(&rig).1[3], "replayed_trigger");
+        assert!(rig.trigger());
+        ignored(&mut rig, "operation_running");
+        rig.work();
+        assert_eq!(record(&rig).1, ["last_word", "not_read", "converted", "-"]);
+
+        let mut rig = Rig::with_secure(|| true);
+        rig.typed(&[5]);
+        ignored(&mut rig, "secure_input");
+    }
+
+    #[test]
+    fn a_ghostty_attempt_that_finds_nothing_leaves_a_trace_without_text() {
+        let mut rig = Rig::new();
+        front(&rig, GHOSTTY);
+        rig.typed(&[5, 4]);
+        click(&mut rig);
+        accessibility(&rig, Probe::Empty);
+        run_selection(&mut rig);
+        let (record, names) = record(&rig);
+        assert_eq!(
+            names,
+            [
+                "selection",
+                "trusted_empty",
+                "nothing",
+                "no_field_memory_in_this_application"
+            ]
+        );
+        let d = record.details;
+        assert_eq!((d.typed, d.clicks, d.ax.name()), (2, 1, "empty"));
+    }
+
+    #[test]
+    fn terminal_refusals_name_their_rule() {
+        let run = |mut rig: Rig| {
+            run_selection(&mut rig);
+            let (record, names) = record(&rig);
+            let line = record.to_string();
+            for text in ["gh", "hb", "bb", "пр"] {
+                assert!(!line.replace("ghostty", "").contains(text), "{line}");
+            }
+            (names[2], names[3], record.details.matches)
+        };
+        let refused = |rule, matches| ("refused", rule, matches);
+        assert_eq!(
+            run(terminal_selection(1, "bb", "")),
+            refused("terminal_text_not_in_typed_command", 0)
+        );
+        assert_eq!(
+            run(terminal_selection(1, "h", "")),
+            refused("terminal_text_found_more_than_once", 2)
+        );
+        assert_eq!(
+            run(terminal_selection(1, "gh", "x")),
+            refused("terminal_text_after_selection_differs", 1)
+        );
+        assert_eq!(
+            run(terminal_selection(2, "gh", " hb")),
+            ("converted", "-", 1)
+        );
+        for (id, clicks, rule) in [
+            (GHOSTTY, 2, "terminal_clicks_before_the_drag"),
+            ("com.googlecode.iterm2", 1, "terminal_not_supported"),
+        ] {
+            let mut rig = terminal_selection(0, "gh", " hb");
+            rig.shared().forget();
+            front(&rig, id);
+            rig.typed(&[5, 4, SPACE, 4, 11]);
+            for _ in 0..clicks {
+                click(&mut rig);
+            }
+            assert_eq!(run(rig), refused(rule, 1), "{id}");
+        }
+        let mut rig = Rig::new();
+        front(&rig, TERMINAL);
+        click(&mut rig);
+        selected(&rig, "gh");
+        assert_eq!(run(rig), refused("terminal_nothing_typed", 0));
+    }
+
+    #[test]
+    fn other_outcomes_are_named() {
+        let mut rig = Rig::new();
+        front(&rig, "com.google.Chrome");
+        let run = |rig: &mut Rig, probe: Probe| {
+            click(rig);
+            copies(rig, probe, None);
+            run_selection(rig);
+            record(rig).1
+        };
+        assert_eq!(
+            run(&mut rig, Probe::Empty)[1..],
+            ["copy_nothing", "nothing", "field_memory_empty"]
+        );
+        assert_eq!(
+            run(&mut rig, Probe::Text("gh".into()))[1..],
+            [
+                "single_line_not_on_allow_list",
+                "refused",
+                "selection_cannot_be_used"
+            ]
+        );
+        assert_eq!(
+            run(&mut rig, Probe::Text("12\n34".into()))[1..],
+            ["copy", "nothing", "nothing_to_convert"]
+        );
+        // A failure is recorded too.
+        let mut rig = Rig::new();
+        rig.worker.injector.fail = true;
+        rig.typed(&[5]);
+        assert!(rig.trigger());
+        rig.work();
+        assert_eq!(record(&rig).1[3], "operation_failed");
     }
 }
