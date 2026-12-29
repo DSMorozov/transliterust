@@ -1380,9 +1380,9 @@ where
             return Err(Rule::TypedElsewhere);
         }
         let typed = planner::typed_text(&job.line.keys, &job.pair).ok_or(Rule::NotInCommand)?;
-        // After such a click the screen cannot show where the cursor is.
         let rows = self.fresh_field(job)?;
-        if !send_end && !planner::cursor_shows(&job.line, &typed, &rows) {
+        // Without Ctrl+E: after some clicks the screen cannot show where the cursor is.
+        if !send_end && !planner::cursor_shows(&job.line, &typed, &rows, selected) {
             return Err(Rule::CursorUnseen);
         }
         // Ctrl+E reaches only the end of the first line of a prompt of two.
@@ -4652,8 +4652,8 @@ mod tests {
     #[test]
     fn what_was_typed_since_the_last_click_must_stand_once() {
         let unseen = "screen_cannot_show_where_the_cursor_is";
-        // "gh hb", a click before it, "g", a click before that, "g": "ggh hb" on the screen
-        // is what typing at the end would give too.
+        // "gh", a click, " hb": the screen shows "hb" twice, so the text typed since the
+        // click may stand at the other place, with the cursor there.
         let mut rig = switched();
         click(&mut rig);
         rig.typed(&[SPACE, 4, 11]);
@@ -4675,5 +4675,24 @@ mod tests {
         });
         rig.shared().expire();
         assert!(rig.shared().line().memory.is_empty());
+    }
+
+    /// Rows do not show how many blanks a break hides: after a click only a selection from
+    /// the text typed since then is taken.
+    #[test]
+    fn several_rows_after_a_click_take_only_what_was_typed_since() {
+        for (selected, expected) in [
+            ("gg", "accepted_by_screen_text"),
+            ("hb", "screen_cannot_show_where_the_cursor_is"),
+        ] {
+            let mut rig = switched();
+            click(&mut rig);
+            rig.typed(&[5, 5]);
+            serve(&mut rig);
+            on_screen(&rig, &["older gh hb\n  gg"]);
+            let (done, why) = drag_over(&mut rig, selected);
+            assert_eq!(why, expected, "{selected}");
+            assert_eq!(typed_over(&done), selected == "gg");
+        }
     }
 }

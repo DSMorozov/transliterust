@@ -167,18 +167,27 @@ pub fn field_ends_with(rows: &[String], typed: &str) -> bool {
     false
 }
 
-/// Whether a field that ends with the typed keys also shows that the cursor is at its end. It
-/// does unless keys were typed after a click: then only if the text typed since the last click,
-/// without blanks at its end, stands once in the field. That text went in at the cursor, so its
-/// only place being the end of the field puts the cursor there.
-pub fn cursor_shows(line: &LineSnapshot, typed: &str, rows: &[String]) -> bool {
+/// Whether Backspaces from the cursor erase exactly the typed keys from `selected` on, in a
+/// field that ends with them.
+///
+/// Keys typed with no click between them stand together right before the cursor, so this holds
+/// for any number of rows. After a click followed by typing, only the text typed since the last
+/// click is known to stand there. In one row it is enough that this text, without blanks at its
+/// end, stands once in the field: that puts the cursor at the end. Across rows the screen does
+/// not show how many blanks a break hides, so the selection itself must be in that text.
+pub fn cursor_shows(line: &LineSnapshot, typed: &str, rows: &[String], selected: &str) -> bool {
     if line.cursor_adrift {
         return false;
     }
     if !line.cursor_unsure {
         return true;
     }
-    let since: String = typed.chars().skip(line.click_at.unwrap_or(0)).collect();
+    let click = line.click_at.unwrap_or(0);
+    if rows.len() > 1 {
+        let start = typed.find(selected).map(|at| typed[..at].chars().count());
+        return start.is_some_and(|start| start >= click);
+    }
+    let since: String = typed.chars().skip(click).collect();
     times_in_field(rows, since.trim_end()) == 1
 }
 
@@ -187,22 +196,53 @@ pub fn field_is(row: &str, typed: &str) -> bool {
     comparable(row.trim_end()) == comparable(typed.trim_end())
 }
 
-/// How many times `selected` stands in the input field, blanks at its end aside: those at the
-/// end of a row are not on the screen, so a text that ends with one may stand there unseen. A
-/// break between rows may stand for a
-/// space or for nothing: the larger count is taken.
+/// At how many places `selected` may stand in the input field, blanks at its end aside: those
+/// at the end of a row are not on the screen, so a break between rows may hide any number of
+/// them, or none inside a long word. Never less than the number of places in the real text.
 pub fn times_in_field(rows: &[String], selected: &str) -> usize {
-    let wanted: Vec<char> = comparable(selected.trim_end()).chars().collect();
-    if wanted.is_empty() {
-        return 0;
+    /// Whether `text`, where `None` is a break, goes on with `wanted`.
+    fn goes_on(text: &[Option<char>], wanted: &[char]) -> bool {
+        let Some((&next, more)) = wanted.split_first() else {
+            return true;
+        };
+        match text.split_first() {
+            None => false,
+            Some((&Some(c), rest)) => c == next && goes_on(rest, more),
+            // One of the hidden blanks, or past the break.
+            Some((None, rest)) => (next == ' ' && goes_on(text, more)) || goes_on(rest, wanted),
+        }
     }
-    let count = |text: String| {
-        let text: Vec<char> = comparable(&text).chars().collect();
-        text.windows(wanted.len())
-            .filter(|window| *window == wanted.as_slice())
-            .count()
+
+    let wanted: Vec<char> = comparable(selected.trim_end()).chars().collect();
+    let Some(blanks) = wanted.iter().position(|&c| c != ' ') else {
+        return 0;
     };
-    count(rows.join(" ")).max(count(rows.concat()))
+    let (before, from) = wanted.split_at(blanks);
+    let mut text = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        if index > 0 {
+            text.push(None);
+        }
+        text.extend(comparable(row).chars().map(Some));
+    }
+    // A place is told by where the first character that is not a blank stands. The blanks
+    // before it are there, or may be hidden in a break.
+    let room = |end: usize| {
+        let mut blanks = 0;
+        for token in text[..end].iter().rev() {
+            match token {
+                Some(' ') => blanks += 1,
+                Some(_) => break,
+                None => return usize::MAX,
+            }
+        }
+        blanks
+    };
+    (0..text.len())
+        .filter(|&at| {
+            text[at] == Some(from[0]) && goes_on(&text[at..], from) && room(at) >= before.len()
+        })
+        .count()
 }
 
 /// Whether the text after the selection is what follows it in the typed line `tail`, and
@@ -934,22 +974,70 @@ mod tests {
         assert!(!recalls("", &at(Some("gh"), false)));
     }
 
-    /// Every short history of typing, erasing and clicking over older text that was never
-    /// seen: wherever Backspaces would be sent without Ctrl+E, they must do what the screen
-    /// promises.
+    #[test]
+    fn a_break_between_rows_may_hide_blanks() {
+        let rows = |rows: &[&str]| rows.iter().map(ToString::to_string).collect::<Vec<_>>();
+        // "a  a a" wrapped after the second blank: "  a" stands twice.
+        assert_eq!(times_in_field(&rows(&["a  a", "a"]), "  a"), 2);
+        assert_eq!(times_in_field(&rows(&["a  a", "a"]), "a a"), 1);
+        // A word broken in two, and a selection over a break.
+        assert_eq!(times_in_field(&rows(&["x gh", "bdn y"]), "ghbdn"), 1);
+        assert_eq!(times_in_field(&rows(&["one", "two"]), "one two"), 1);
+        assert_eq!(times_in_field(&rows(&["one two"]), "  two"), 0);
+        assert_eq!(times_in_field(&rows(&["one two"]), "two "), 1);
+    }
+
+    /// The rows that Claude Code shows for `text`: broken at a blank, which is dropped, or
+    /// inside a word that is longer than a row. Blanks at the end of a row are kept here; they
+    /// are not in the screen text.
+    fn wrapped(text: &[char], width: usize) -> Vec<Vec<char>> {
+        let mut rows = Vec::new();
+        let mut rest = text;
+        while rest.len() > width {
+            match rest[..=width].iter().rposition(|&c| c == ' ') {
+                Some(blank) if blank > 0 => {
+                    rows.push(rest[..blank].to_vec());
+                    rest = &rest[blank + 1..];
+                }
+                _ => {
+                    rows.push(rest[..width].to_vec());
+                    rest = &rest[width..];
+                }
+            }
+        }
+        rows.push(rest.to_vec());
+        rows
+    }
+
+    /// Every short history of typing, erasing and clicking, over older text that was never
+    /// seen or from a sent prompt on, shown in one row and wrapped: wherever a selection is
+    /// accepted, with Ctrl+E or without, the Backspaces must do what the screen promises.
     #[test]
     fn no_accepted_history_erases_in_the_wrong_place() {
-        const STEPS: usize = 6;
+        explore(5);
+    }
+
+    #[test]
+    #[ignore = "about a minute and a half; run after a change of the screen rules"]
+    fn no_longer_accepted_history_erases_in_the_wrong_place() {
+        explore(6);
+    }
+
+    fn explore(steps: usize) {
         const LETTERS: [(u16, char); 3] = [(0, 'a'), (1, 'b'), (SPACE_CODE, ' ')];
+        const WIDTHS: [usize; 4] = [usize::MAX - 1, 3, 4, 6];
 
         #[derive(Clone)]
         struct World {
             line: TypedLine,
             field: Vec<char>,
             cursor: usize,
-            /// A click that no key followed: Ctrl+E would be needed.
+            /// A click that no key followed: Ctrl+E is needed.
             stirred: bool,
         }
+
+        /// Right and wrong acceptances, in one row and in several.
+        type Counts = [[usize; 2]; 2];
 
         fn key(code: u16, class: KeyClass) -> InputEvent {
             let stroke = KeyStroke {
@@ -964,26 +1052,46 @@ mod tests {
             }
         }
 
-        fn check(world: &World, pair: &LayoutPair, counts: &mut [usize; 2]) {
+        /// The decision of the worker for a selection that the program copied.
+        fn check(world: &World, pair: &LayoutPair, counts: &mut Counts) {
             let line = world.line.snapshot();
-            if world.stirred || line.keys.is_empty() {
+            if line.keys.is_empty() {
                 return;
             }
             let typed = typed_text(&line.keys, pair).unwrap();
-            // Blanks at the end of a row are not on the screen.
-            let row: String = world.field.iter().collect();
-            let rows = [row.trim_end().to_string()];
-            if !field_ends_with(&rows, &typed) || !cursor_shows(&line, &typed, &rows) {
-                return;
-            }
-            let shown: Vec<char> = rows[0].chars().collect();
-            for start in 0..shown.len() {
-                for end in start + 1..=shown.len() {
-                    let selected: String = shown[start..end].iter().collect();
-                    if times_in_field(&rows, &selected) != 1 {
+            let by_screen = !line.known_from_start || line.cursor_unsure;
+            for width in WIDTHS {
+                let real = wrapped(&world.field, width);
+                let rows: Vec<String> = real
+                    .iter()
+                    .map(|row| row.iter().collect::<String>().trim_end().to_string())
+                    .collect();
+                if !field_ends_with(&rows, &typed) || (world.stirred && by_screen && rows.len() > 1)
+                {
+                    continue;
+                }
+                let mut selections: Vec<String> = real
+                    .iter()
+                    .flat_map(|row| {
+                        (0..row.len()).flat_map(move |start| {
+                            (start + 1..=row.len()).map(move |end| row[start..end].iter().collect())
+                        })
+                    })
+                    .collect();
+                selections.sort();
+                selections.dedup();
+                for selected in selections {
+                    if times_in_field(&rows, &selected) != 1
+                        || (by_screen
+                            && !world.stirred
+                            && !cursor_shows(&line, &typed, &rows, &selected))
+                        || (by_screen
+                            && world.stirred
+                            && !(line.known_from_start && field_is(&rows[0], &typed)))
+                    {
                         continue;
                     }
-                    let converted = "X".repeat(end - start);
+                    let converted = "X".repeat(selected.chars().count());
                     let rule = TerminalRule {
                         clicks_move_cursor: false,
                         screen_checked: false,
@@ -993,17 +1101,39 @@ mod tests {
                     else {
                         continue;
                     };
+                    let shown: Vec<char> = selected.trim_end().chars().collect();
+                    let Some(start) = world
+                        .field
+                        .windows(shown.len().max(1))
+                        .position(|window| window == shown)
+                    else {
+                        continue;
+                    };
+                    let end = start + selected.chars().count();
                     let mut wanted = world.field.clone();
-                    wanted.splice(start..end, converted.chars());
+                    wanted.splice(start..end.min(wanted.len()), converted.chars());
                     let mut done = world.field.clone();
-                    let from = world.cursor.saturating_sub(old.chars().count());
-                    done.splice(from..world.cursor, new.chars());
-                    counts[usize::from(done != wanted)] += 1;
+                    let cursor = if world.stirred {
+                        done.len()
+                    } else {
+                        world.cursor
+                    };
+                    let from = cursor.saturating_sub(old.chars().count());
+                    done.splice(from..cursor, new.chars());
+                    // Blanks at the very end make no difference to what is read.
+                    let read = |mut text: Vec<char>| {
+                        while text.last() == Some(&' ') {
+                            text.pop();
+                        }
+                        text
+                    };
+                    counts[usize::from(rows.len() > 1)][usize::from(read(done) != read(wanted))] +=
+                        1;
                 }
             }
         }
 
-        fn walk(world: &World, steps: usize, pair: &LayoutPair, counts: &mut [usize; 2]) {
+        fn walk(world: &World, steps: usize, pair: &LayoutPair, counts: &mut Counts) {
             check(world, pair, counts);
             if steps == 0 {
                 return;
@@ -1046,8 +1176,8 @@ mod tests {
             second.insert(code, Mods::default(), ch);
         }
         let pair = LayoutPair { first, second };
-        let mut counts = [0, 0];
-        for older in ["", "a", "b", "ab", "a "] {
+        let mut counts = [[0, 0], [0, 0]];
+        for older in ["", "a", "b", "ab", "a ", " a", "a  "] {
             for cursor in 0..=older.len() {
                 let mut line = TypedLine::default();
                 line.on_event(&InputEvent::FocusChanged, AppKind::Terminal);
@@ -1057,12 +1187,23 @@ mod tests {
                     cursor,
                     stirred: false,
                 };
-                walk(&world, STEPS, &pair, &mut counts);
+                walk(&world, steps, &pair, &mut counts);
             }
         }
-        let [right, wrong] = counts;
-        println!("accepted: {right} right, {wrong} wrong");
-        assert!(right > 1000);
-        assert_eq!(wrong, 0);
+        // A line known from its start: an empty prompt after Ctrl+C.
+        let mut line = TypedLine::default();
+        line.on_event(&key(8, KeyClass::NewLine), AppKind::Terminal);
+        let world = World {
+            line,
+            field: Vec::new(),
+            cursor: 0,
+            stirred: false,
+        };
+        walk(&world, steps + 1, &pair, &mut counts);
+        let [[one, one_wrong], [several, several_wrong]] = counts;
+        println!("one row: {one} right, {one_wrong} wrong");
+        println!("several rows: {several} right, {several_wrong} wrong");
+        assert!(one > 1000 && several > 1000);
+        assert_eq!((one_wrong, several_wrong), (0, 0));
     }
 }
