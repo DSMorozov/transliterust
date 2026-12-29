@@ -162,7 +162,12 @@ fn text_after(element: &AXUIElement, units: usize) -> Option<String> {
     let count = count.downcast::<CFNumber>().ok()?.as_isize()?;
     let location = range.location + range.length;
     let length = (count - location).min(isize::try_from(units).ok()?);
-    (length > 0).then(|| text_in(element, CFRange { location, length }))?
+    match length {
+        // At the end of the text: known to be empty.
+        0 => Some(String::new()),
+        1.. => text_in(element, CFRange { location, length }),
+        _ => None,
+    }
 }
 
 fn text_in(element: &AXUIElement, mut range: CFRange) -> Option<String> {

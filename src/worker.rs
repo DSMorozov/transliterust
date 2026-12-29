@@ -51,6 +51,8 @@ const SELECTION_HOLD: Duration = Duration::from_secs(3);
 const CURSOR_PROOF_UNITS: usize = 200;
 /// Pause between two looks at a late copy or paste.
 const FOLLOW_STEP: Duration = Duration::from_millis(10);
+/// Text read after a terminal selection; more than the longest typed line.
+const TERMINAL_SCREEN_UNITS: usize = 600;
 const ESCAPE_CODE: u16 = 53;
 /// Time the focused application gets to follow the switch before held keys are re-posted.
 const SETTLE: Duration = Duration::from_millis(50);
@@ -691,12 +693,22 @@ where
             return;
         };
         if job.app == AppKind::Terminal {
-            let tail = planner::terminal_replaces(&job.app_id)
-                .then(|| planner::terminal_tail(&job.line, &selected, &converted.text, &job.pair))
-                .flatten();
+            let Some(rule) = planner::terminal_replaces(&job.app_id) else {
+                return self.refuse();
+            };
+            let tail =
+                planner::terminal_tail(&job.line, &selected, &converted.text, &job.pair, rule);
             let Some((old, new)) = tail else {
                 return self.refuse();
             };
+            if rule.screen_checked {
+                let at = self
+                    .screen
+                    .around_cursor(TERMINAL_SCREEN_UNITS, SCREEN_LIMIT);
+                if !at.selected || !planner::ends_the_screen(&old, &selected, at.after.as_deref()) {
+                    return self.refuse();
+                }
+            }
             let Some(erase) = planner::backspaces(&old) else {
                 return self.refuse();
             };
@@ -1679,7 +1691,7 @@ mod tests {
         click(&mut rig);
         selected(&rig, "g");
         assert_eq!(run_selection(&mut rig), ["beep", "release"]);
-        // Terminal.app is not measured: always the sound, also through the clipboard.
+        // Terminal.app without a selected range to check the screen by: the sound.
         front(&rig, "com.apple.Terminal");
         rig.shared().forget();
         rig.typed(&[5]);
@@ -2177,5 +2189,72 @@ mod tests {
         assert!(!rig.engine.closes_panel(&key(ESCAPE_CODE, option)));
         assert!(rig.engine.closes_panel(&key(ESCAPE_CODE, plain)));
         assert_eq!(closed.load(Ordering::Acquire), 1);
+    }
+
+    const TERMINAL: &str = "com.apple.Terminal";
+
+    /// "gh hb" typed in Terminal.app, then `clicks` mouse downs; `selection` is selected and
+    /// `after` follows it on the screen.
+    fn terminal_selection(clicks: usize, selection: &str, after: &str) -> Rig {
+        let mut rig = Rig::new();
+        front(&rig, TERMINAL);
+        rig.typed(&[5, 4, SPACE, 4, 11]);
+        for _ in 0..clicks {
+            click(&mut rig);
+        }
+        selected(&rig, selection);
+        screen_after(&rig, after);
+        rig
+    }
+
+    fn screen_after(rig: &Rig, after: &str) {
+        *rig.worker.screen.at.lock().unwrap() = AtCursor {
+            selected: true,
+            after: Some(after.into()),
+            ..AtCursor::default()
+        };
+    }
+
+    #[test]
+    fn terminal_app_replaces_a_selection_of_the_typed_command_and_turns_it_back() {
+        // A drag, and a double click.
+        for clicks in [1, 2] {
+            let mut rig = terminal_selection(clicks, "gh", " hb\n\n");
+            assert_eq!(
+                run_selection(&mut rig),
+                ["type 5 пр hb", "select 2", "release"],
+                "{clicks}"
+            );
+            assert_eq!(
+                run_selection(&mut rig),
+                ["type 5 gh hb", "select 1", "release"]
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_app_gives_the_sound_for_any_other_selection() {
+        let sound = ["beep", "release"];
+        // Twice in the command.
+        let mut rig = terminal_selection(1, "h", " hb");
+        assert_eq!(run_selection(&mut rig), sound);
+        // The same text in earlier output or in a full-screen program: more follows it.
+        let mut rig = terminal_selection(1, "gh", " hb\n$ gh hb");
+        assert_eq!(run_selection(&mut rig), sound);
+        // Not in the command at all.
+        let mut rig = terminal_selection(1, "bb", "");
+        assert_eq!(run_selection(&mut rig), sound);
+        // Nothing typed.
+        let mut rig = Rig::new();
+        front(&rig, TERMINAL);
+        click(&mut rig);
+        selected(&rig, "gh");
+        screen_after(&rig, "");
+        assert_eq!(run_selection(&mut rig), sound);
+        // A command recalled with the arrows.
+        let mut rig = terminal_selection(0, "gh", " hb");
+        key_of(&mut rig, KeyClass::Unseen);
+        click(&mut rig);
+        assert_eq!(run_selection(&mut rig), sound);
     }
 }

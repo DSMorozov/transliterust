@@ -88,13 +88,44 @@ pub fn ends_paste_wait(age: Duration, moved: bool, acted: bool) -> bool {
     moved || (acted && age >= PASTE_GRACE)
 }
 
+/// How a selection is replaced in a terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TerminalRule {
+    /// A click or double click may move the shell cursor away from the end of the line.
+    pub clicks_move_cursor: bool,
+    /// The screen after the selection must be the rest of the typed line, which rules out a
+    /// selection in earlier output or in a full-screen program.
+    pub screen_checked: bool,
+}
+
 /// The terminal rule, the one place to change after further measurements: in which terminals
 /// a selection found in the typed line is replaced. Everywhere else it gives the sound.
 ///
-/// Ghostty: measured that a drag selection does not move the cursor. Terminal.app: reading a
-/// mouse selection and the cursor position afterwards are not measured.
-pub fn terminal_replaces(bundle_id: &str) -> bool {
-    bundle_id == "com.mitchellh.ghostty"
+/// Measured (artifacts/22-live-tests.md): in Terminal.app a mouse selection is readable and
+/// drag, double click and single click leave the cursor at the end of the line. In Ghostty a
+/// drag leaves it, a double or single click moves it.
+pub fn terminal_replaces(bundle_id: &str) -> Option<TerminalRule> {
+    match bundle_id {
+        "com.apple.Terminal" => Some(TerminalRule {
+            clicks_move_cursor: false,
+            screen_checked: true,
+        }),
+        "com.mitchellh.ghostty" => Some(TerminalRule {
+            clicks_move_cursor: true,
+            screen_checked: false,
+        }),
+        _ => None,
+    }
+}
+
+/// Whether the text after the selection is what follows it in the typed line `tail`, and
+/// nothing else. Blanks and line breaks (wrapping, empty rows) do not count.
+pub fn ends_the_screen(tail: &str, selected: &str, after: Option<&str>) -> bool {
+    let visible = |text: &str| -> String { text.split_whitespace().collect() };
+    match (tail.strip_prefix(selected), after) {
+        (Some(rest), Some(after)) => visible(rest) == visible(after),
+        _ => false,
+    }
 }
 
 /// Text to put in place of a selection (or to insert), typed or pasted.
@@ -145,8 +176,9 @@ pub fn terminal_tail(
     selected: &str,
     converted: &str,
     pair: &LayoutPair,
+    rule: TerminalRule,
 ) -> Option<(String, String)> {
-    if line.cursor_unsure || selected.is_empty() {
+    if (rule.clicks_move_cursor && line.cursor_unsure) || selected.is_empty() {
         return None;
     }
     let typed: Vec<char> = line
@@ -676,10 +708,12 @@ mod tests {
     #[test]
     fn a_terminal_selection_must_stand_exactly_once_in_the_typed_line() {
         let pair = pair();
+        let ghostty = terminal_replaces("com.mitchellh.ghostty").unwrap();
         // "gh gh n"
         let mut typed = line(&[5, 4, SPACE_CODE, 5, 4, SPACE_CODE, 45], EN);
-        let tail =
-            |typed: &LineSnapshot, selected: &str| terminal_tail(typed, selected, "X", &pair);
+        let tail = |typed: &LineSnapshot, selected: &str| {
+            terminal_tail(typed, selected, "X", &pair, ghostty)
+        };
         assert_eq!(tail(&typed, "h n"), Some(("h n".into(), "X".into())));
         assert_eq!(tail(&typed, " gh "), Some((" gh n".into(), "Xn".into())));
         assert_eq!(tail(&typed, "gh"), None, "twice");
@@ -687,12 +721,21 @@ mod tests {
         assert_eq!(tail(&typed, ""), None);
         typed.cursor_unsure = true;
         assert_eq!(tail(&typed, "h n"), None);
+        // Clicks do not move the cursor of Terminal.app.
+        let terminal = terminal_replaces("com.apple.Terminal").unwrap();
+        assert!(terminal_tail(&typed, "h n", "X", &pair, terminal).is_some());
     }
 
     #[test]
-    fn only_ghostty_replaces_a_terminal_selection() {
-        assert!(terminal_replaces("com.mitchellh.ghostty"));
-        assert!(!terminal_replaces("com.apple.Terminal"));
+    fn two_terminals_replace_and_one_checks_the_screen() {
+        assert!(terminal_replaces("com.apple.Terminal").is_some_and(|r| r.screen_checked));
+        assert!(terminal_replaces("com.mitchellh.ghostty").is_some_and(|r| r.clicks_move_cursor));
+        assert_eq!(terminal_replaces("com.googlecode.iterm2"), None);
+        assert!(ends_the_screen("gh b", "gh", Some(" b\n\n")));
+        assert!(ends_the_screen("gh", "gh", Some("")));
+        assert!(!ends_the_screen("gh", "gh", Some("\n$ echo")));
+        assert!(!ends_the_screen("gh b", "gh", Some("")));
+        assert!(!ends_the_screen("gh", "gh", None));
     }
 
     #[test]

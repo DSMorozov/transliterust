@@ -501,9 +501,10 @@ impl Context {
         if is_disabled_notice(kind) {
             self.recover();
         } else {
-            self.shared.notify(InputEvent::MouseDown {
-                t_ns: CGEvent::timestamp(Some(event)),
-            });
+            self.shared.notify(mouse_event(
+                CGEvent::flags(Some(event)),
+                CGEvent::timestamp(Some(event)),
+            ));
         }
     }
 
@@ -532,6 +533,15 @@ impl Context {
 
     fn all_enabled(&self) -> bool {
         self.taps().all(|tap| CGEvent::tap_is_enabled(tap))
+    }
+}
+
+/// An Option click moves the cursor in a terminal: what was typed no longer tells where it is.
+fn mouse_event(flags: CGEventFlags, t_ns: u64) -> InputEvent {
+    if flags.0 & CGEventFlags::MaskAlternate.0 != 0 {
+        InputEvent::Interrupted
+    } else {
+        InputEvent::MouseDown { t_ns }
     }
 }
 
@@ -1287,5 +1297,17 @@ mod tests {
         gate.release(start + MAX_HOLD);
         assert_eq!(gate.time_left(generation, start), None);
         assert!(!gate.extend(ms(100), start));
+    }
+
+    #[test]
+    fn an_option_click_is_not_an_ordinary_click() {
+        assert_eq!(
+            mouse_event(CGEventFlags(0), 5),
+            InputEvent::MouseDown { t_ns: 5 }
+        );
+        assert_eq!(
+            mouse_event(CGEventFlags::MaskAlternate, 5),
+            InputEvent::Interrupted
+        );
     }
 }
