@@ -140,7 +140,7 @@ impl App {
                     self.current_tap.set(Some(started.handle()));
                     *tap = Some(started);
                     changed = true;
-                    log::info!("event taps started");
+                    log::info!("event taps started build={}", transliterust::BUILD_COMMIT);
                 }
                 Err(error) => {
                     failed = true;
