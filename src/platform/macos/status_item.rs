@@ -3,7 +3,7 @@
 //! Slice S9 creates one [`MenuBar`] on the main thread and calls [`MenuBar::refresh`]
 //! when the permission or another part of the status changes.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use objc2::rc::Retained;
@@ -21,6 +21,7 @@ use objc2_foundation::{
 
 use super::icon;
 use super::settings_panel::{PanelModel, SettingsPanel};
+use crate::core::key_caps::Caps;
 use crate::core::types::Access;
 use crate::platform::{AppControl, SettingsStore};
 
@@ -60,7 +61,26 @@ impl IconState {
     }
 }
 
-fn show_icon(item: &NSStatusItem, state: IconState, mtm: MainThreadMarker) {
+/// What the icon shows, so that it is drawn again only when that changes.
+#[derive(Clone, Copy, Debug, Default)]
+struct Shown {
+    /// `None` until the panel has read the status for the first time.
+    state: Option<IconState>,
+    caps: Caps,
+}
+
+impl Shown {
+    /// Takes the new letters; the state to draw with, if the picture changes by them.
+    fn letters(&mut self, caps: Caps) -> Option<IconState> {
+        if std::mem::replace(&mut self.caps, caps) == caps {
+            return None;
+        }
+        // The warning triangle has no letters.
+        self.state.filter(|state| state.symbol().is_none())
+    }
+}
+
+fn show_icon(item: &NSStatusItem, state: IconState, caps: Caps, mtm: MainThreadMarker) {
     let Some(button) = item.button(mtm) else {
         return;
     };
@@ -70,7 +90,7 @@ fn show_icon(item: &NSStatusItem, state: IconState, mtm: MainThreadMarker) {
             &NSString::from_str(symbol),
             Some(&description),
         ),
-        None => Some(icon::key_caps(state.description())),
+        None => Some(icon::key_caps(caps, state.description())),
     };
     match image {
         Some(image) => {
@@ -197,6 +217,7 @@ impl ToggleTarget {
 /// The icon in the menu bar together with its panel. Dropping it removes the icon.
 pub struct MenuBar {
     target: Retained<ToggleTarget>,
+    shown: Rc<Cell<Shown>>,
 }
 
 impl MenuBar {
@@ -207,10 +228,17 @@ impl MenuBar {
     ) -> Self {
         let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
         let icon_item = item.clone();
+        let shown = Rc::new(Cell::new(Shown::default()));
+        let for_panel = shown.clone();
         let panel = SettingsPanel::new(
             mtm,
             PanelModel::new(control, store),
-            Box::new(move |state| show_icon(&icon_item, state, mtm)),
+            Box::new(move |state| {
+                let mut now = for_panel.get();
+                now.state = Some(state);
+                for_panel.set(now);
+                show_icon(&icon_item, state, now.caps, mtm);
+            }),
         );
 
         let controller = NSViewController::new(mtm);
@@ -252,7 +280,18 @@ impl MenuBar {
                 button.setAction(Some(sel!(togglePanel:)));
             }
         }
-        Self { target }
+        Self { target, shown }
+    }
+
+    /// Puts the letter of the active layout in front.
+    pub fn set_caps(&self, caps: Caps) {
+        let mut now = self.shown.get();
+        let redraw = now.letters(caps);
+        self.shown.set(now);
+        if let Some(state) = redraw {
+            let mtm = self.target.mtm();
+            show_icon(&self.target.ivars().item, state, caps, mtm);
+        }
     }
 
     /// Reads the status again and updates the icon and the panel.
@@ -293,6 +332,27 @@ mod tests {
         assert_eq!(IconState::of(false, Access::Granted), IconState::Off);
         assert_eq!(IconState::of(true, Access::Missing), IconState::Warning);
         assert_eq!(IconState::of(false, Access::Missing), IconState::Warning);
+    }
+
+    #[test]
+    fn redrawn_only_when_the_front_letter_changes() {
+        let other = Caps {
+            front: 'Я',
+            back: 'Z',
+        };
+        let mut shown = Shown::default();
+        // Before the first status nothing is drawn, but the letters are kept.
+        assert_eq!(shown.letters(other), None);
+        assert_eq!(shown.caps, other);
+        for state in [IconState::Normal, IconState::Off] {
+            shown.state = Some(state);
+            assert_eq!(shown.letters(other), None);
+            assert_eq!(shown.letters(Caps::default()), Some(state));
+            assert_eq!(shown.letters(Caps::default()), None);
+            assert_eq!(shown.letters(other), Some(state));
+        }
+        shown.state = Some(IconState::Warning);
+        assert_eq!(shown.letters(Caps::default()), None);
     }
 
     #[test]

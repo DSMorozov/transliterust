@@ -25,6 +25,7 @@ use objc2_foundation::{
     NSDistributedNotificationCenter, NSNotification, NSNotificationCenter,
     NSNotificationSuspensionBehavior, NSObject, NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer,
 };
+use transliterust::core::key_caps;
 use transliterust::core::settings::Settings;
 use transliterust::core::types::{InputEvent, Status};
 use transliterust::platform::macos::clipboard::MacClipboard;
@@ -154,6 +155,14 @@ impl App {
         changed
     }
 
+    /// Puts the letter of the active layout in front on the icon; draws only on a change.
+    fn show_layout(&self) {
+        if let Some(menu) = self.menu.get() {
+            let pair = self.layouts.pair();
+            menu.set_caps(key_caps::caps(pair.as_ref(), self.layouts.current()));
+        }
+    }
+
     fn refresh_menu(&self) {
         if let Some(menu) = self.menu.get() {
             menu.refresh();
@@ -165,6 +174,7 @@ impl App {
         self.layouts.reload(self.mtm, settings.layout_pair.as_ref());
         self.shared.forget();
         self.refresh_menu();
+        self.show_layout();
     }
 
     fn front_changed(&self, bundle_id: Option<String>) {
@@ -172,6 +182,7 @@ impl App {
         let kind = app_kind::classify(&id);
         self.shared.front.store(Arc::new(Front { id, kind }));
         self.layouts.refresh_current(self.mtm);
+        self.show_layout();
         match self.current_tap.get() {
             Some(tap) => tap.notify(InputEvent::FocusChanged),
             None => self.shared.forget(),
@@ -180,6 +191,7 @@ impl App {
 
     fn check(&self) {
         self.layouts.refresh_current(self.mtm);
+        self.show_layout();
         // Keys typed under secure input are not seen: the older ones are stale.
         if ffi::secure_input_enabled() {
             self.shared.forget();
@@ -249,6 +261,7 @@ define_class!(
         #[unsafe(method(selectionChanged:))]
         fn selection_changed(&self, _notification: &NSNotification) {
             self.ivars().layouts.refresh_current(self.mtm());
+            self.ivars().show_layout();
         }
     }
 );
@@ -406,6 +419,7 @@ fn main() {
         Box::new(DefaultsStore::default()),
     ));
     app.refresh_menu();
+    app.show_layout();
     check_periodically(&app);
     application.run();
 }
