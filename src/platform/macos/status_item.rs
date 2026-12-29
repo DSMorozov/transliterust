@@ -15,8 +15,7 @@ use objc2_app_kit::{
     NSVariableStatusItemLength, NSViewController, NSWorkspace,
 };
 use objc2_foundation::{
-    NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol, NSRectEdge, NSString,
-    ns_string,
+    NSNotification, NSNotificationCenter, NSObject, NSRectEdge, NSString, ns_string,
 };
 
 use super::icon;
@@ -178,14 +177,7 @@ impl ToggleTarget {
             .frontmostApplication()
             .filter(|app| app.processIdentifier() != own_pid());
         previous.replace(front);
-        let application = NSApplication::sharedApplication(mtm);
-        // `activate` exists since macOS 14.
-        if application.respondsToSelector(sel!(activate)) {
-            application.activate();
-        } else {
-            #[allow(deprecated)]
-            application.activateIgnoringOtherApps(true);
-        }
+        NSApplication::sharedApplication(mtm).activate();
         popover.showRelativeToRect_ofView_preferredEdge(button.bounds(), &button, NSRectEdge::MinY);
         // The system may decline the activation; the key window still takes Esc then.
         if let Some(window) = panel.view().window() {
@@ -204,11 +196,7 @@ impl ToggleTarget {
             .frontmostApplication()
             .map(|app| app.processIdentifier());
         if should_give_back(front, own_pid()) {
-            let application = NSApplication::sharedApplication(self.mtm());
-            // Since macOS 14; before that no yielding is needed.
-            if application.respondsToSelector(sel!(yieldActivationToApplication:)) {
-                application.yieldActivationToApplication(&previous);
-            }
+            NSApplication::sharedApplication(self.mtm()).yieldActivationToApplication(&previous);
             previous.activateWithOptions(NSApplicationActivationOptions::empty());
         }
     }

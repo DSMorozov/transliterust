@@ -22,9 +22,9 @@
     <string>0.0.0</string>
     <key>CFBundleVersion</key>
     <string>0.0.0</string>
-    <!-- Required by SMAppService (launch at login). -->
+    <!-- Required by NSApplication's activate (the settings panel). -->
     <key>LSMinimumSystemVersion</key>
-    <string>13.0</string>
+    <string>14.0</string>
     <!-- Menu bar only: no Dock icon, no application menu. -->
     <key>LSUIElement</key>
     <true/>

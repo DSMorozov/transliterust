@@ -2,7 +2,7 @@
 //!
 //! Only access to all applications counts. Since macOS 27.3 `AXIsProcessTrusted` is also
 //! true when the user allowed some applications only, so the question is asked with the
-//! "all applications" target, whose constants are looked up at run time to keep macOS 13
+//! "all applications" target, whose constants are looked up at run time to keep macOS 14
 //! working. The answer is never cached. No Input Monitoring is asked for, and the
 //! `CGPreflight*` functions are not used (they stay false although posting works).
 //! [`PermissionWatcher`] reports changes both from the system notification and from a
@@ -299,7 +299,7 @@ mod tests {
         assert_eq!(names(true, 27), "System & App Protection Override");
         assert_eq!(names(false, 27), "Device Control and Data Access");
         assert_eq!(names(false, 26), "Accessibility");
-        assert_eq!(names(false, 13), "Accessibility");
+        assert_eq!(names(false, 14), "Accessibility");
     }
 
     #[test]
