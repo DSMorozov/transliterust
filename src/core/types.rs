@@ -128,6 +128,9 @@ pub struct LineSnapshot {
     pub boundary: usize,
     /// Terminals only: keys were typed after a click and may not be in the order of `keys`.
     pub cursor_unsure: bool,
+    /// Since a click, only keys that do not show where the cursor is: spaces, or typing that
+    /// was erased again.
+    pub cursor_adrift: bool,
     /// Everything on the current input line was typed since a plain Enter or Ctrl+C, so
     /// `keys` is the whole line and reaches its end. Trusted in terminals only.
     pub known_from_start: bool,

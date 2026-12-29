@@ -1251,6 +1251,10 @@ where
             return Err(Rule::TypedElsewhere);
         }
         let typed = planner::typed_text(&job.line.keys, &job.pair).ok_or(Rule::NotInCommand)?;
+        // After such a click the screen cannot show where the cursor is.
+        if !send_end && job.line.cursor_adrift {
+            return Err(Rule::BlankNotExcluded);
+        }
         let rows = self.fresh_field(job)?;
         // Ctrl+E reaches only the end of the first line of a prompt of two.
         if send_end && rows.len() > 1 {
@@ -4240,5 +4244,32 @@ mod tests {
         on_screen(&rig, &["hb"]);
         let (done, why) = drag_over(&mut rig, "hb");
         assert_eq!((done, why), (vec_of(&CONVERTED), "-"));
+    }
+
+    /// Keys that the screen cannot show leave the cursor at the click: nothing may be erased
+    /// there without Ctrl+E.
+    #[test]
+    fn a_click_followed_by_nothing_visible_erases_nothing() {
+        let mut rig = switched();
+        click(&mut rig);
+        rig.typed(&[SPACE]);
+        serve(&mut rig);
+        on_screen(&rig, &["older gh hb"]);
+        assert_eq!(
+            drag_over(&mut rig, "hb"),
+            (
+                vec_of(&["beep", "release"]),
+                "screen_cannot_exclude_blank_at_end"
+            )
+        );
+        // A character typed and erased again: the line is forgotten.
+        let mut rig = switched();
+        click(&mut rig);
+        rig.typed(&[5]);
+        key_event(&mut rig, 51, KeyClass::Backspace);
+        serve(&mut rig);
+        on_screen(&rig, &["older gh hb"]);
+        let (done, _) = drag_over(&mut rig, "hb");
+        assert!(!done.iter().any(|act| act.starts_with("type")), "{done:?}");
     }
 }

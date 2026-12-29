@@ -27,6 +27,8 @@ pub struct TypedLine {
     mid_word: bool,
     /// See `LineSnapshot::cursor_unsure`.
     cursor_unsure: bool,
+    /// See `LineSnapshot::cursor_adrift`.
+    cursor_adrift: bool,
     /// See `LineSnapshot::known_from_start`.
     known_from_start: bool,
     /// An Enter was pressed on a line that was not known: it may have been taken by something
@@ -52,7 +54,11 @@ impl TypedLine {
                 KeyClass::Character if self.mid_word => self.state = EditState::Typed,
                 KeyClass::Character | KeyClass::Space => {
                     // Typed after a click: it may have gone into the middle of the line.
-                    self.cursor_unsure |= self.state == EditState::Suspect && !self.keys.is_empty();
+                    let clicked = self.state == EditState::Suspect && !self.keys.is_empty();
+                    self.cursor_unsure |= clicked;
+                    // A space does not show where it went.
+                    self.cursor_adrift =
+                        class == KeyClass::Space && (self.cursor_adrift || clicked);
                     self.mid_word = false;
                     self.keys.push(stroke);
                     self.state = EditState::Typed;
@@ -144,6 +150,7 @@ impl TypedLine {
             keys: self.keys.clone(),
             boundary: self.boundary,
             cursor_unsure: self.cursor_unsure,
+            cursor_adrift: self.cursor_adrift,
             known_from_start: self.known_from_start,
             switched_away: self.switched_away,
         }
@@ -193,6 +200,10 @@ impl TypedLine {
         {
             // What stands before that space was never seen.
             self.lose();
+        } else if self.cursor_unsure && self.keys.len() == self.boundary {
+            // Everything typed since the click is erased again: the cursor is where the
+            // click put it, not after the keys that are left.
+            self.cursor_adrift = true;
         }
         self.state = EditState::Typed;
     }
@@ -207,6 +218,7 @@ impl TypedLine {
         self.keys.clear();
         self.boundary = 0;
         self.cursor_unsure = false;
+        self.cursor_adrift = false;
         self.known_from_start = false;
         self.enter_seen = false;
         self.state = EditState::Unknown;
@@ -579,5 +591,29 @@ mod tests {
             line.on_event(&event, app);
             assert!(!line.snapshot().switched_away, "{event:?}");
         }
+    }
+
+    #[test]
+    fn a_space_or_erased_typing_after_a_click_leaves_the_cursor_adrift() {
+        let app = AppKind::Terminal;
+        let mut line = TypedLine::default();
+        feed(&mut line, app, &[1, 2]);
+        line.on_event(&CLICK, app);
+        feed(&mut line, app, &[SPACE_CODE]);
+        assert!(line.snapshot().cursor_adrift);
+        feed(&mut line, app, &[3]);
+        assert!(
+            !line.snapshot().cursor_adrift,
+            "a visible key shows the place"
+        );
+        feed(&mut line, app, &[SPACE_CODE]);
+        assert!(!line.snapshot().cursor_adrift);
+
+        let mut line = TypedLine::default();
+        feed(&mut line, app, &[1, 2]);
+        line.on_event(&CLICK, app);
+        feed(&mut line, app, &[3]);
+        backspace(&mut line);
+        assert!(line.snapshot().cursor_adrift);
     }
 }
