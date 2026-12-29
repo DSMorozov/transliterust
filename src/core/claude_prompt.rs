@@ -39,6 +39,15 @@ pub fn input_field(screen: &str) -> Option<Vec<String>> {
     Some(field)
 }
 
+/// Whether the screen shows that keys are taken as commands (vim mode). Only what is visible
+/// can be told.
+pub fn vim_commands(screen: &str) -> bool {
+    screen.lines().any(|row| {
+        let row = row.trim_start();
+        row.starts_with("-- NORMAL --") || row.starts_with("-- VISUAL")
+    })
+}
+
 fn is_rule(row: &str) -> bool {
     let row = row.trim_end();
     row.chars().count() >= MIN_RULE && row.chars().all(|c| c == RULE)

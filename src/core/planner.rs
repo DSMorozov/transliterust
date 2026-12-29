@@ -146,6 +146,35 @@ pub fn typed_text(keys: &[KeyStroke], pair: &LayoutPair) -> Option<String> {
         .collect()
 }
 
+/// Whether the input field on the screen ends with what was typed. Blanks at the end of a row
+/// are not shown, so those at the end of the keys and at a break between rows are not compared.
+pub fn field_ends_with(rows: &[String], typed: &str) -> bool {
+    let typed: Vec<char> = comparable(typed.trim_end()).chars().collect();
+    let mut left = typed.as_slice();
+    if left.is_empty() {
+        return false;
+    }
+    for (index, row) in rows.iter().enumerate().rev() {
+        let row: Vec<char> = comparable(row.trim_end()).chars().collect();
+        if left.len() <= row.len() {
+            return row.ends_with(left);
+        }
+        // The rest is on the rows above; the space at the break was dropped.
+        let Some(head) = left.strip_suffix(row.as_slice()).filter(|_| index > 0) else {
+            return false;
+        };
+        let end = head
+            .iter()
+            .rposition(|&c| c != ' ')
+            .map_or(0, |last| last + 1);
+        left = &head[..end];
+        if left.is_empty() {
+            return true;
+        }
+    }
+    false
+}
+
 /// Whether the text after the selection is what follows it in the typed line `tail`, and
 /// nothing else. Blanks and line breaks (wrapping, empty rows) do not count.
 pub fn ends_the_screen(tail: &str, selected: &str, after: Option<&str>) -> bool {
@@ -879,5 +908,14 @@ mod tests {
         assert!(!recalls("gh", &at(None, false)));
         assert!(!recalls("gh", &at(Some("gh"), true)));
         assert!(!recalls("", &at(Some("gh"), false)));
+    }
+
+    #[test]
+    fn the_field_ends_with_the_typed_keys_over_its_rows() {
+        let rows = |rows: &[&str]| rows.iter().map(|r| r.to_string()).collect::<Vec<_>>();
+        assert!(field_ends_with(&rows(&["old gh hb"]), "gh hb "));
+        assert!(field_ends_with(&rows(&["gh", "hb"]), "gh hb"));
+        assert!(!field_ends_with(&rows(&["gh hb", "x"]), "gh hb"));
+        assert!(!field_ends_with(&rows(&["gh"]), "  "));
     }
 }
