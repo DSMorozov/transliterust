@@ -4492,4 +4492,14 @@ mod tests {
         program_copies(&rig, "hb", None);
         assert_eq!(run_selection(&mut rig), REPLACED);
     }
+
+    #[test]
+    fn a_live_replacement_waits_for_two_equal_reads_of_the_field() {
+        let mut rig = live("gh", "hb");
+        on_screen(&rig, &["gh", "gh h", "gh hb", "gh hb"]);
+        assert_eq!(run_selection(&mut rig), LIVE);
+        let mut rig = live("gh hb", "hb");
+        rig.worker.screen.flicker.store(true, Ordering::Release);
+        sound(&mut rig, "screen_text_not_fresh_in_time");
+    }
 }
