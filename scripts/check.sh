@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Checks to pass before a change goes to main: format, lints, tests, Info.plist.
-# Installs nothing. Run from anywhere inside the repository: scripts/check.sh
+# Installs nothing, but on a fresh clone cargo downloads the crates listed in Cargo.lock from
+# the network. The Rust toolchain is not pinned: as warnings are errors (-D warnings), a Rust
+# update can make the checks fail on unchanged code. This is accepted knowingly.
+# Run from anywhere inside the repository: scripts/check.sh
 #
 # The pre-push hook (.githooks/pre-push) runs this script. On a fresh clone enable it once:
 #     git config core.hooksPath .githooks
