@@ -132,19 +132,20 @@ names!(
         LineNotKnown = "terminal_line_not_typed_from_its_start",
         SwitchedAway = "terminal_line_continued_after_switching_application",
         TypedElsewhere = "terminal_typed_in_another_field",
-        /// Converted, although the line is not known from its start: the screen showed it.
-        ScreenAccepted = "accepted_by_screen_text",
         PromptNotFound = "screen_prompt_field_not_found",
-        PromptRows = "screen_prompt_field_has_several_rows",
-        ScreenTailDiffers = "screen_text_does_not_end_with_typed_keys",
         ScreenStale = "screen_text_not_fresh_in_time",
-        /// Ctrl+E is needed, and a blank that the screen does not show may be at the end.
-        BlankNotExcluded = "screen_cannot_exclude_blank_at_end",
-        NothingKept = "terminal_no_typed_keys_for_this_drag",
+        /// Converted: the program's own selection was removed by one Backspace.
+        LiveReplaced = "replaced_in_live_selection",
+        LiveNotConfirmed = "live_selection_not_confirmed_by_accessibility",
+        LiveEnded = "live_selection_ended_by_key_or_click",
+        LiveElsewhere = "live_selection_in_another_field",
+        LiveNotInField = "live_selection_text_not_in_prompt",
+        LiveBlankLost = "live_selection_blank_after_text_removed",
+        LiveDiffers = "live_selection_result_differs_method_switched_off",
+        LiveOff = "live_selection_switched_off_after_failed_check",
         /// VS Code family, a copy without the editor's note.
         NotTextArea = "vscode_focus_not_a_text_area_outside_the_terminal",
         CopyDiffers = "vscode_copy_differs_from_selection",
-        CursorUnseen = "screen_cannot_show_where_the_cursor_is",
         TooShort = "drag_selection_too_short",
         DoubleClick = "terminal_double_click_selection_not_readable",
         NoMemoryHere = "no_field_memory_in_this_application",
