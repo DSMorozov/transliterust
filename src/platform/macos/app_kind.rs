@@ -63,6 +63,12 @@ pub fn classify(bundle_id: &str) -> AppKind {
     }
 }
 
+/// Browsers that correct and expand typed text by themselves: a word that may have been
+/// changed is not erased without seeing it.
+pub fn corrects_text(bundle_id: &str) -> bool {
+    bundle_id == "com.apple.Safari"
+}
+
 /// Applications whose empty Accessibility answer means "nothing selected": native editors, and
 /// Ghostty (measured). Everywhere else a selection may exist that Accessibility does not report
 /// (measured in VS Code; canvas editors in browsers, unlisted web-based applications).

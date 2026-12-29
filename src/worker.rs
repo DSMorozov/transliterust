@@ -24,10 +24,10 @@ use crate::core::planner;
 use crate::core::settings::Settings;
 use crate::core::typed_line::TypedLine;
 use crate::core::types::{
-    AppKind, Chord, EditState, InputEvent, KeyStroke, LayoutId, LineSnapshot, OutChar, Pasted,
-    Plan, Probe,
+    AppKind, AtCursor, Chord, EditState, InputEvent, KeyStroke, LayoutId, LineSnapshot, OutChar,
+    Pasted, Plan, Probe,
 };
-use crate::platform::macos::app_kind::trusts_empty_selection;
+use crate::platform::macos::app_kind::{corrects_text, trusts_empty_selection};
 use crate::platform::{Alert, Clipboard, Injector, LayoutProvider, ScreenReader, SelectionReader};
 
 /// Longest wait for the system to report the new layout.
@@ -334,7 +334,7 @@ where
         if let Plan::TypeOver { erase, .. } = plan
             && planner::reads_screen(job.app)
         {
-            let at = self.screen.at_cursor(erase, SCREEN_LIMIT);
+            let at = self.at_cursor(job, erase);
             plan = planner::check_screen(plan, &job.line, job.app, &at, &job.pair);
         }
         // A click, a switch of application or missed keys since the trigger, or a worker
@@ -352,6 +352,12 @@ where
         );
         self.record(job, to);
         self.switch(to);
+    }
+
+    fn at_cursor(&self, job: &Job, units: usize) -> AtCursor {
+        let mut at = self.screen.at_cursor(units, SCREEN_LIMIT);
+        at.unsure |= corrects_text(&job.app_id);
+        at
     }
 
     fn selection(&self, job: &Job) {
@@ -433,7 +439,7 @@ where
         };
         let at = if planner::reads_screen(job.app) {
             let units = last.new.encode_utf16().count();
-            self.screen.at_cursor(units, SCREEN_LIMIT)
+            self.at_cursor(job, units)
         } else {
             Default::default()
         };
@@ -554,7 +560,7 @@ mod tests {
 
     use super::*;
     use crate::core::layout_map::LayoutMap;
-    use crate::core::types::{AtCursor, Copied, KeyClass, Mods};
+    use crate::core::types::{Copied, KeyClass, Mods};
 
     const EN: LayoutId = LayoutId(1);
     const RU: LayoutId = LayoutId(2);
@@ -783,6 +789,7 @@ mod tests {
             *self.worker.screen.at.lock().unwrap() = AtCursor {
                 selected,
                 before: Some(before.into()),
+                unsure: false,
             };
         }
 
@@ -1201,5 +1208,23 @@ mod tests {
         run_selection(&mut rig);
         rig.shows("something else", false);
         assert_eq!(run_selection(&mut rig), ["release"]);
+    }
+
+    #[test]
+    fn safari_does_not_erase_a_finished_word_it_does_not_report() {
+        // "gh " may have been expanded to something longer.
+        for (id, expected) in [
+            ("com.apple.Safari", &["release"][..]),
+            (
+                "com.google.Chrome",
+                &["type 3 пр ", "select 2", "release"][..],
+            ),
+        ] {
+            let mut rig = Rig::new();
+            front(&rig, id);
+            rig.typed(&[5, 4, SPACE]);
+            assert!(rig.trigger());
+            assert_eq!(rig.work(), expected, "{id}");
+        }
     }
 }

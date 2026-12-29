@@ -42,20 +42,34 @@ impl SelectionReader for AxSelection {
 impl ScreenReader for AxSelection {
     /// Reads only the range asked for, never the whole text of the element.
     fn at_cursor(&self, units: usize, limit: Duration) -> AtCursor {
-        let Some(focused) = focused_element(limit) else {
-            return AtCursor::default();
+        let started = Instant::now();
+        let mut at = read_at_cursor(units, limit);
+        at.unsure = at.before.is_none() && timed_out(started.elapsed(), limit);
+        at
+    }
+}
+
+/// A request that took the whole limit was cut off (less a margin for the rounding of the
+/// system timeout).
+fn timed_out(elapsed: Duration, limit: Duration) -> bool {
+    elapsed >= limit.saturating_sub(Duration::from_millis(5))
+}
+
+fn read_at_cursor(units: usize, limit: Duration) -> AtCursor {
+    let Some(focused) = focused_element(limit) else {
+        return AtCursor::default();
+    };
+    let Some(range) = selected_range(&focused) else {
+        let answer = probe_of(attribute(&focused, "AXSelectedText"));
+        return AtCursor {
+            selected: matches!(answer, Probe::Text(_)),
+            ..AtCursor::default()
         };
-        let Some(range) = selected_range(&focused) else {
-            let answer = probe_of(attribute(&focused, "AXSelectedText"));
-            return AtCursor {
-                selected: matches!(answer, Probe::Text(_)),
-                before: None,
-            };
-        };
-        AtCursor {
-            selected: range.length > 0,
-            before: text_before(&focused, range.location, units),
-        }
+    };
+    AtCursor {
+        selected: range.length > 0,
+        before: text_before(&focused, range.location, units),
+        ..AtCursor::default()
     }
 }
 
@@ -156,6 +170,14 @@ mod tests {
         assert_eq!(probe_of(Err(AXError::NoValue)), Probe::Empty);
         assert_eq!(probe_of(Err(AXError(-25204))), Probe::Unavailable);
         assert_eq!(probe_of(Err(AXError(-25205))), Probe::Unavailable);
+    }
+
+    #[test]
+    fn a_request_that_took_the_whole_limit_timed_out() {
+        let ms = Duration::from_millis;
+        assert!(timed_out(ms(100), ms(100)));
+        assert!(timed_out(ms(96), ms(100)));
+        assert!(!timed_out(ms(30), ms(100)));
     }
 
     #[test]

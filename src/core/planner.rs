@@ -171,6 +171,7 @@ pub fn turn_back(new: &str, app: AppKind, at: &AtCursor) -> Option<usize> {
             .ends_with(&comparable(new))
             .then_some(count),
         None if app == AppKind::Ordinary && new.ends_with(char::is_whitespace) => None,
+        None if at.unsure && new.contains(char::is_whitespace) => None,
         None => Some(count),
     }
 }
@@ -218,11 +219,13 @@ pub fn check_screen(
                 (true, _) => return Plan::Nothing,
             }
         }
-        // Text is corrected when a word is finished, so in a native application an
-        // unchecked word with a space after it is not safe to erase. Browsers and
-        // web-based applications often report nothing at all.
+        // Text is corrected when a word is finished, so an unchecked word with a space
+        // after it is not safe to erase in a native application, in a browser that corrects
+        // text, or after a request that ran out of time. Other browsers and web-based
+        // applications often report nothing at all.
         None if at.selected
-            || (app == AppKind::Ordinary && word.last().is_some_and(|k| k.code == SPACE_CODE)) =>
+            || ((app == AppKind::Ordinary || at.unsure)
+                && word.last().is_some_and(|k| k.code == SPACE_CODE)) =>
         {
             return Plan::Nothing;
         }
@@ -362,6 +365,7 @@ mod tests {
         AtCursor {
             selected,
             before: before.map(str::to_owned),
+            unsure: false,
         }
     }
 
@@ -441,6 +445,19 @@ mod tests {
             }
             assert_eq!(checked(&codes, app, &at(Some("ay!"), false)), None);
             assert_eq!(checked(&codes, app, &at(None, true)), None);
+        }
+    }
+
+    #[test]
+    fn without_an_answer_a_finished_word_is_not_erased() {
+        for app in [AppKind::Browser, AppKind::WebBased] {
+            let mut unknown = at(None, false);
+            unknown.unsure = true;
+            assert_eq!(checked(&[5, 4, SPACE_CODE], app, &unknown), None, "{app:?}");
+            // A word without a space after it cannot have been corrected yet.
+            assert_eq!(checked(&[5, 4], app, &unknown), Some(2));
+            assert_eq!(turn_back("a b", app, &unknown), None);
+            assert_eq!(turn_back("ab", app, &unknown), Some(2));
         }
     }
 
