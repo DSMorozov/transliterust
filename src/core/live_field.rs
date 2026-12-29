@@ -57,8 +57,8 @@ pub enum Removed {
     Selection(Option<Slot>),
     /// The copied text and the blank after it, which the copy does not show.
     SelectionAndBlank(Option<Slot>),
-    /// Only the last character: the selection was not in the input field.
-    LastCharacter(char),
+    /// One character, anywhere: the selection was not in the input field.
+    OneCharacter(char),
     /// Nothing that shows.
     Nothing,
     /// Anything else, or it cannot be told.
@@ -134,7 +134,6 @@ fn same(a: &[Option<char>], b: &[Option<char>]) -> bool {
 struct Outcomes {
     selection: Vec<(Text, Slot)>,
     and_blank: Vec<(Text, Slot)>,
-    last: Option<(Text, char)>,
 }
 
 fn outcomes(before: &[String], copied: &str) -> Outcomes {
@@ -149,17 +148,48 @@ fn outcomes(before: &[String], copied: &str) -> Outcomes {
             and_blank.push((slot.with(""), slot));
         }
     }
-    // An empty last row is a line of its own: what Backspace removes there is no character.
-    let last = before.last().and_then(|row| row.chars().last()).map(|c| {
-        let mut all = text(before);
-        all.pop();
-        (all, c)
-    });
     Outcomes {
         selection,
         and_blank,
-        last,
     }
+}
+
+/// The characters that are neither blanks nor breaks: wrapping the field anew keeps them.
+fn letters(text: &[Option<char>]) -> Vec<char> {
+    text.iter()
+        .flatten()
+        .copied()
+        .filter(|&c| c != ' ')
+        .collect()
+}
+
+/// The character that `after` lacks, if it is `before` less exactly one.
+fn one_less(before: &[char], after: &[char]) -> Option<char> {
+    if before.len() != after.len() + 1 {
+        return None;
+    }
+    let same_start = before.iter().zip(after).take_while(|(a, b)| a == b).count();
+    (before[same_start + 1..] == after[same_start..]).then(|| before[same_start])
+}
+
+/// The one character that is missing after the Backspace. Removing a selection takes at least
+/// two letters (see `tellable`), so it is never taken for this.
+fn one_missing(before: &[Option<char>], after: &[Option<char>]) -> Option<char> {
+    let (a, b) = (letters(before), letters(after));
+    if a != b {
+        return one_less(&a, &b);
+    }
+    // A blank: the breaks are read as blanks, so a field wrapped anew is not recognised.
+    let chars = |text: &[Option<char>]| {
+        let mut all: Vec<char> = text.iter().map(|c| c.unwrap_or(' ')).collect();
+        all.truncate(
+            all.iter()
+                .rposition(|&c| c != ' ')
+                .map_or(0, |last| last + 1),
+        );
+        all
+    };
+    one_less(&chars(before), &chars(after))
 }
 
 /// Every break taken for the blank that the program dropped there.
@@ -182,9 +212,13 @@ pub fn whole(rows: &[String], copied: &str) -> Option<Slot> {
 pub fn tellable(before: &[String], copied: &str) -> bool {
     let all = outcomes(before, copied);
     let now = text(before);
-    let visible = all.selection.iter().chain(&all.and_blank).all(|(kept, _)| {
-        !same(kept, &now) && all.last.as_ref().is_none_or(|(last, _)| !same(kept, last))
-    });
+    let visible = all
+        .selection
+        .iter()
+        .chain(&all.and_blank)
+        .all(|(kept, _)| !same(kept, &now));
+    // One letter and a blank could not be told from the removal of one character.
+    let letters = copied.chars().filter(|&c| c != ' ').count();
     let apart = all.selection.iter().all(|(without, _)| {
         all.and_blank
             .iter()
@@ -194,7 +228,7 @@ pub fn tellable(before: &[String], copied: &str) -> bool {
     let two_blanks = places(before, copied)
         .iter()
         .any(|place| place.suffix.starts_with(&[Some(' '), Some(' ')]));
-    visible && apart && !two_blanks
+    visible && apart && !two_blanks && letters > 1
 }
 
 /// `before` and `after`: the rows of the field around one Backspace; `copied` is what the drag
@@ -209,12 +243,12 @@ pub fn removed(before: &[String], copied: &str, after: &[String]) -> Removed {
     }
     let all = outcomes(before, copied);
     let after = text(after);
-    // Nothing else is in the input: whatever it shows now, unless one character went.
+    if let Some(c) = one_missing(&text(before), &after) {
+        return Removed::OneCharacter(c);
+    }
+    // Nothing else is in the input: whatever it shows now.
     if let Some(slot) = whole(before, copied) {
-        return match all.last {
-            Some((kept, c)) if same(&kept, &after) => Removed::LastCharacter(c),
-            _ => Removed::Selection(Some(slot)),
-        };
+        return Removed::Selection(Some(slot));
     }
     // A break is first taken for the blank that the program dropped there (measured), in
     // both fields; then only in the field before; then nothing is assumed.
@@ -241,21 +275,31 @@ pub fn removed(before: &[String], copied: &str, after: &[String]) -> Removed {
         let only = |mut slots: Vec<Slot>| (slots.len() == 1).then(|| slots.remove(0));
         let selection = slots(&all.selection);
         let and_blank = slots(&all.and_blank);
-        let last = all.last.as_ref().filter(|(kept, _)| fits(kept));
-        match (selection.is_empty(), and_blank.is_empty(), last) {
-            (false, true, None) => return Removed::Selection(only(selection)),
-            (true, false, None) => return Removed::SelectionAndBlank(only(and_blank)),
-            (true, true, Some(&(_, c))) => return Removed::LastCharacter(c),
-            (true, true, None) => {}
-            _ => return Removed::Other,
+        match (selection.is_empty(), and_blank.is_empty()) {
+            (false, true) => return Removed::Selection(only(selection)),
+            (true, false) => return Removed::SelectionAndBlank(only(and_blank)),
+            (true, true) => {}
+            (false, false) => return Removed::Other,
         }
     }
     Removed::Other
 }
 
-/// Whether the field ends with `marker` as something that is not part of `expected`.
+/// Whether `marker`, typed at the end of a line, is seen: at the end of the field, or at the
+/// end of an earlier row without which the field is `expected`.
 pub fn shows_marker(rows: &[String], expected: &[Option<char>], marker: char) -> bool {
-    rows.last().is_some_and(|row| row.ends_with(marker)) && !same(&text(rows), expected)
+    if same(&text(rows), expected) {
+        return false;
+    }
+    // At the end of the field it is where the cursor was, whatever else differs.
+    rows.last().is_some_and(|row| row.ends_with(marker))
+        || rows.iter().enumerate().any(|(index, row)| {
+            row.strip_suffix(marker).is_some_and(|kept| {
+                let mut without = rows.to_vec();
+                without[index] = kept.to_string();
+                same(&text(&without), expected)
+            })
+        })
 }
 
 /// The rows of the field after `marker` was typed at its end: the number of blanks before it
@@ -294,7 +338,7 @@ mod tests {
         match removed(&rows(before), copied, &rows(after)) {
             Removed::Selection(slot) => ("selection", name(&slot)),
             Removed::SelectionAndBlank(slot) => ("and blank", name(&slot)),
-            Removed::LastCharacter(_) => ("last", None),
+            Removed::OneCharacter(_) => ("one", None),
             Removed::Nothing => ("nothing", None),
             Removed::Other => ("other", None),
         }
@@ -306,10 +350,10 @@ mod tests {
         for (after, expected) in [
             ("alpha  charlie", ("selection", Some(8))),
             ("alpha charlie", ("and blank", Some(7))),
-            ("alpha bravo charli", ("last", None)),
+            ("alpha bravo charli", ("one", None)),
             ("alpha bravo charlie", ("nothing", None)),
             ("alpha bravo", ("other", None)),
-            ("alpha brav charlie", ("other", None)),
+            ("alpha brav charlie", ("one", None)),
         ] {
             assert_eq!(told(before, "bravo", &[after]), expected, "{after}");
         }
@@ -362,7 +406,7 @@ mod tests {
         assert!(tellable(&rows(&["alpha bravo charlie"]), "bravo"));
         // Removing " b" and removing "b" show the same.
         assert!(!tellable(&rows(&["gh b"]), " b"));
-        assert_eq!(told(&["gh b"], " b", &["gh"]), ("other", None));
+        assert_eq!(told(&["gh b"], " b", &["gh"]), ("one", None));
         // An empty last line.
         assert_eq!(told(&["gh", ""], "gh", &["gh", ""]), ("other", None));
     }
@@ -376,7 +420,7 @@ mod tests {
                 "{after:?}"
             );
         }
-        assert_eq!(told(&["gh"], "gh", &["g"]), ("last", None));
+        assert_eq!(told(&["gh"], "gh", &["g"]), ("one", None));
         assert_eq!(told(&["gh"], "gh", &["gh"]), ("nothing", None));
         assert!(whole(&rows(&["x gh"]), "gh").is_none());
     }
@@ -387,6 +431,60 @@ mod tests {
         assert!(!tellable(&rows(&["a hb hb"]), "hb"));
         assert!(!tellable(&rows(&["a hb  c"]), "hb"));
         assert!(tellable(&rows(&["a hb c hb d"]), "hb"));
+    }
+
+    #[test]
+    fn one_missing_character_is_named_wherever_it_was() {
+        let missing = |before: &[&str], copied: &str, after: &[&str]| match removed(
+            &rows(before),
+            copied,
+            &rows(after),
+        ) {
+            Removed::OneCharacter(c) => Some(c),
+            _ => None,
+        };
+        let one = &["x ghbdtn y"];
+        assert_eq!(missing(one, "ghbdtn", &["x gbdtn y"]), Some('h'));
+        assert_eq!(missing(&["ghbdtn"], "ghbdtn", &["ghbdn"]), Some('t'));
+        assert_eq!(missing(&["hbb hb"], "hb", &["hb hb"]), Some('b'));
+        assert_eq!(missing(one, "ghbdtn", &["xghbdtn y"]), Some(' '));
+        // A letter gone and the field wrapped anew.
+        assert_eq!(
+            missing(
+                &["alpha bravo", "charlie"],
+                "bravo",
+                &["alpha brav charlie"]
+            ),
+            Some('o')
+        );
+        // A selection of two characters is more than one.
+        assert_eq!(missing(&["x gh y"], "gh", &["x  y"]), None);
+        assert_eq!(missing(&["gh"], "gh", &[""]), None);
+        // One letter and a blank could be taken for one character.
+        assert!(!tellable(&rows(&["x g y"]), " g"));
+    }
+
+    #[test]
+    fn a_marker_at_the_end_of_an_earlier_line_is_seen() {
+        let expected = text(&rows(&["x gh", "second."]));
+        assert!(shows_marker(&rows(&["x gh.", "second."]), &expected, '.'));
+        assert!(!shows_marker(&rows(&["x gh", "second."]), &expected, '.'));
+        assert_eq!(
+            hidden_blanks(&rows(&["x gh.", "second."]), &expected, '.'),
+            None
+        );
+    }
+
+    #[test]
+    fn a_row_of_the_measured_width_is_full() {
+        let slot = Slot {
+            prefix: Vec::new(),
+            suffix: text(&rows(&["", "rest"])),
+        };
+        for (length, counted) in [(106, true), (107, false), (108, false)] {
+            let field = rows(&[&"a".repeat(length), "rest"]);
+            assert_eq!(slot.steps_back(&field, 108).is_some(), counted, "{length}");
+        }
     }
 
     #[test]

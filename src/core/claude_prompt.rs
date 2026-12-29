@@ -12,6 +12,8 @@ const PROMPT: &str = "\u{276f}\u{a0}";
 const RULE: char = '\u{2500}';
 /// Shortest row of `RULE` that is taken for the line under the field.
 const MIN_RULE: usize = 10;
+/// Columns of the screen that a row of the field does not use.
+const MARGINS: usize = 4;
 const INDENT: &str = "  ";
 
 /// The rows of the input field, without the prompt sign and the indentation. `None` if the
@@ -39,8 +41,7 @@ pub fn input_field(screen: &str) -> Option<Vec<String>> {
     Some(field)
 }
 
-/// Characters in a row of the input field: the line under it spans the terminal, and the
-/// field is indented.
+/// Characters that a row of the field holds. Measured: a rule line of 112 and a full row of 108.
 pub fn width(screen: &str) -> usize {
     screen
         .lines()
@@ -48,7 +49,7 @@ pub fn width(screen: &str) -> usize {
         .map(|row| row.trim_end().chars().count())
         .max()
         .unwrap_or(0)
-        .saturating_sub(INDENT.len())
+        .saturating_sub(MARGINS)
 }
 
 /// Whether the screen shows that keys are taken as commands (vim mode). Only what is visible
@@ -79,6 +80,12 @@ mod tests {
 
     fn rows(field: &str) -> Option<Vec<String>> {
         input_field(&screen(field))
+    }
+
+    #[test]
+    fn a_row_holds_four_characters_less_than_the_rule_line() {
+        let rule = RULE.to_string().repeat(112);
+        assert_eq!(width(&format!("{rule}\n\u{276f}\u{a0}x\n{rule}")), 108);
     }
 
     #[test]

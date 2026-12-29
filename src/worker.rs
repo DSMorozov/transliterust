@@ -105,6 +105,10 @@ pub struct Line {
     memory: FieldMemory<Remembered>,
     /// The mouse was dragged in a terminal after the last typed key.
     drag: Option<drag::Watch>,
+    /// `events` at the latest drag: tells a drag made during an operation.
+    dragged_at: u64,
+    /// The clipboard's change count at the start of the operation now running in a terminal.
+    count_while_busy: Option<isize>,
     /// Numbers the button presses in terminals, and the clipboard's change count at the last
     /// one, taken by the worker.
     presses: u64,
@@ -635,10 +639,14 @@ impl<L: LayoutProvider> Engine<L> {
                 // The clipboard is never asked here: the taps must not wait for it.
                 InputEvent::MouseDown { .. } => {
                     line.presses += 1;
+                    line.count_at_press = None;
                     let _ = self.jobs.send(Job::Press(line.presses));
                 }
                 InputEvent::Dragged { .. } => {
-                    let before = line.count_at_press.take();
+                    // A busy worker takes the count at the press too late: the operation
+                    // itself leaves the clipboard of a terminal as it is.
+                    let before = line.count_at_press.take().or(line.count_while_busy);
+                    line.dragged_at = line.events;
                     line.drag = Some(drag::Watch::new(before, Instant::now()));
                     line.live = true;
                     line.ended = false;
@@ -1174,10 +1182,27 @@ where
                 None => {}
             }
         }
+        if job.app == AppKind::Terminal {
+            let count = self.clipboard.change_count();
+            self.shared.line().count_while_busy = Some(count);
+        }
         match &job.task {
             Task::LastWord => self.last_word(job),
             Task::Selection => self.selection(job),
             Task::TurnBack(replaced) => self.turn_back(job, replaced),
+        }
+        self.shared.line().count_while_busy = None;
+    }
+
+    /// Call right after keys were posted. They end a selection of the program that was made
+    /// before them (measured: a typed letter does), so a drag made during the operation is no
+    /// longer live. One that ends after this is.
+    fn typed_over_drag(&self, job: &Operation) {
+        // The copy of such a drag must be seen while its time window is open.
+        self.watch_drag();
+        let mut line = self.shared.line();
+        if line.dragged_at > job.events {
+            line.live = false;
         }
     }
 
@@ -1453,6 +1478,7 @@ where
     fn outwait_screen(&self) {
         while !self.screen_expired() {
             self.keys.extend(SELECTION_HOLD);
+            self.watch_drag();
             thread::sleep(FOLLOW_STEP);
         }
     }
@@ -1472,9 +1498,10 @@ where
     /// (measured: artifacts/50 and 54), and the field is read to see that it did, before the
     /// converted text is typed. Then Ctrl+E brings the cursor to the end of the line.
     ///
-    /// Once the Backspace is sent nothing that happens stops the operation: a click or a new
-    /// drag within these tens of milliseconds moves no cursor by a drag, and giving up would
-    /// leave the text erased. Only where the keys would go elsewhere nothing is typed.
+    /// Once the Backspace is sent the operation is not given up, which would leave the text
+    /// erased; only where the keys would go elsewhere nothing is typed. A drag meanwhile does
+    /// not move the cursor. A plain click does, and cannot be seen on the screen: the new text
+    /// is then typed where the click was.
     fn replace_live(
         &self,
         job: &Operation,
@@ -1506,6 +1533,7 @@ where
             after = read();
         }
         if self.moved_away(job, area) {
+            self.typed_over_drag(job);
             self.drop_drag(job, true);
             return self.refuse(job, Rule::LiveMoved);
         }
@@ -1516,13 +1544,15 @@ where
             Removed::Selection(slot) => (slot, "", Rule::LiveReplaced),
             Removed::SelectionAndBlank(slot) => (slot, " ", Rule::LiveReplacedBlank),
             // Not selected in the input: the Backspace took its last character.
-            Removed::LastCharacter(c) => {
+            Removed::OneCharacter(c) => {
                 put_back(&c.to_string());
+                self.typed_over_drag(job);
                 return self.live_refusal(job, Rule::LiveNotInPrompt);
             }
             // Most likely a blank at the end, which the screen does not show.
             Removed::Nothing => {
                 put_back(" ");
+                self.typed_over_drag(job);
                 return self.live_refusal(job, Rule::LiveNothingRemoved);
             }
             Removed::Other => {
@@ -1547,6 +1577,7 @@ where
                     put_back(selected);
                     self.line_end();
                 }
+                self.typed_over_drag(job);
                 self.drop_drag(job, true);
                 let rule = if failures < 2 {
                     Rule::LiveDiffers
@@ -1560,6 +1591,7 @@ where
         let new = format!("{}{blank}", converted.text);
         put_back(&new);
         self.line_end();
+        self.typed_over_drag(job);
         job.converted();
         job.left(rule);
         // A word longer than a row hides nothing at its break, which cannot be counted then.
@@ -1872,11 +1904,14 @@ where
         // A click may have moved the cursor: the converted text stays, and only the marker
         // is erased, from the end of the line, where Ctrl+E is safe to go.
         if !self.may_go_on(job) {
-            if !marked {
+            // Over several rows Ctrl+E may end at another line than the marker's.
+            let one_row = field.as_ref().is_some_and(|field| field.rows.len() == 1);
+            if !(marked && one_row) {
                 return self.refuse(job, Rule::MarkerLeft);
             }
             self.line_end();
             self.injector.type_over(1, &[]);
+            self.typed_over_drag(job);
             return self.refuse(job, Rule::LiveInterrupted);
         }
         let Some(hidden) = hidden(&field) else {
@@ -1896,6 +1931,7 @@ where
         self.injector
             .type_over(erase, &planner::typed_chars(&last.old, to));
         self.line_end();
+        self.typed_over_drag(job);
         job.converted();
         self.finish(job, last.swapped());
     }
@@ -4504,7 +4540,7 @@ mod tests {
         assert_eq!(leaves(&mut rig, &["x  y"]).1, REPLACED_LIVE);
         rig.engine.layouts.current.store(EN.0, Ordering::Release);
         drag_again(&mut rig, "x gh y", "gh");
-        assert_eq!(leaves(&mut rig, &["x g y"]).1, DIFFERS);
+        assert_eq!(leaves(&mut rig, &["x g z"]).1, DIFFERS);
         // The field is covered or gone: the same.
         drag_again(&mut rig, "x gh y", "gh");
         rig.worker.screen.texts.lock().unwrap().clear();
@@ -4761,6 +4797,125 @@ mod tests {
         let mut rig = live("x gh y", "gh");
         click(&mut rig);
         assert_eq!(run_selection(&mut rig), ["beep", "release"]);
+    }
+
+    const NOT_IN_PROMPT: &str = "live_selection_not_in_prompt_last_character_restored";
+
+    /// Check 60, R3: a click put the cursor into a word of the prompt, the drag was elsewhere.
+    #[test]
+    fn one_character_taken_from_inside_a_word_is_typed_back() {
+        for (field, after) in [("x ghbg y", "x gbg y"), ("ghbg", "gbg")] {
+            let mut rig = live(field, "ghbg");
+            assert_eq!(
+                leaves(&mut rig, &[after]),
+                (
+                    acts(&["type 1 ", "type 0 h", "beep", "release"]),
+                    NOT_IN_PROMPT
+                )
+            );
+        }
+    }
+
+    /// Check 60, R1.
+    #[test]
+    fn turn_back_erases_its_marker_on_the_first_of_two_lines() {
+        let mut rig = live("x gh y\n  b", "gh");
+        assert_eq!(leaves(&mut rig, &["x  y\n  b"]).1, REPLACED_LIVE);
+        assert_eq!(
+            leaves(&mut rig, &["x пр y.\n  b"]),
+            (
+                acts(&["type 0 .", "type 1 ", "beep", "release"]),
+                UNVERIFIED
+            )
+        );
+        // After a press the cursor may be on the other line: the marker stays, with the sound.
+        let mut rig = live("x gh y\n  b", "gh");
+        leaves(&mut rig, &["x  y\n  b"]);
+        press_during_read(&rig);
+        assert_eq!(
+            leaves(&mut rig, &["x пр y.\n  b"]),
+            (
+                acts(&["type 0 .", "beep", "release"]),
+                "turn_back_not_verified_marker_left_in_prompt"
+            )
+        );
+    }
+
+    /// Check 60, R2: the sizes measured at 112 columns.
+    #[test]
+    fn a_break_after_a_row_of_the_measured_width_is_not_counted_back() {
+        let screen = |first: &str, second: &str| {
+            let rule = "\u{2500}".repeat(112);
+            format!("{rule}\n\u{276f}\u{a0}{first}\n  {second}\n{rule}")
+        };
+        let show = |rig: &Rig, text: String| {
+            *rig.worker.screen.texts.lock().unwrap() = [text].into();
+        };
+        let address = "h".repeat(108 - "x gh ".len());
+        let mut rig = Rig::new();
+        front(&rig, GHOSTTY);
+        at_field(&rig, 7);
+        show(&rig, screen(&format!("x gh {address}"), "tail"));
+        dragged(&mut rig);
+        program_copies(&rig, "gh", None);
+        serve(&mut rig);
+        assert!(rig.worker.follow_up());
+        show(&rig, screen(&format!("x  {address}"), "tail"));
+        run_selection(&mut rig);
+        assert_eq!(record(&rig).1[3], REPLACED_LIVE);
+        assert_eq!(run_selection(&mut rig), ["beep", "release"]);
+        assert_eq!(record(&rig).1[3], UNVERIFIED);
+    }
+
+    /// A drag that starts and ends while the operation reads the screen, as the engine and the
+    /// program in the terminal would do it.
+    fn drag_during_read(rig: &Rig) {
+        let shared = rig.engine.shared.clone();
+        let count = rig.worker.clipboard.count.clone();
+        at_next_read(rig, move || {
+            let press = InputEvent::MouseDown { t_ns: 0 };
+            let mut line = shared.line();
+            line.apply(&press, AppKind::Terminal);
+            let before = line.count_while_busy;
+            assert!(before.is_some());
+            line.events += 1;
+            line.dragged_at = line.events;
+            line.drag = Some(drag::Watch::new(before, Instant::now()));
+            line.live = true;
+            count.fetch_add(1, Ordering::AcqRel);
+        });
+    }
+
+    #[test]
+    fn a_drag_made_during_the_operation_is_seen_and_is_no_longer_live() {
+        let mut rig = live("x gh y", "gh");
+        drag_during_read(&rig);
+        assert_eq!(leaves(&mut rig, &["x  y"]).1, REPLACED_LIVE);
+        {
+            let line = rig.shared().line();
+            assert!(line.drag.is_some_and(|watch| watch.has_copy()));
+            assert!(!line.live && line.count_while_busy.is_none());
+        }
+        // The next trigger gives the sound and sends no Backspace.
+        rig.worker.follow_up();
+        assert_eq!(leaves(&mut rig, &["x пр y"]).0, ["beep", "release"]);
+        // One made afterwards is live.
+        drag_again(&mut rig, "x gh y", "gh");
+        assert!(rig.shared().line().live);
+    }
+
+    #[test]
+    fn a_drag_without_a_count_at_the_press_takes_the_one_of_the_running_operation() {
+        let mut rig = Rig::new();
+        front(&rig, GHOSTTY);
+        rig.shared().line().count_while_busy = Some(5);
+        click(&mut rig);
+        rig.engine.handle(&InputEvent::Dragged { t_ns: 0 }, false);
+        let line = rig.shared().line();
+        assert_eq!(line.dragged_at, line.events);
+        let mut watch = line.drag.unwrap();
+        watch.observe(6, Instant::now());
+        assert!(watch.has_copy());
     }
 
     #[test]
