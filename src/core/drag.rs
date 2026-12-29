@@ -82,12 +82,12 @@ impl Watch {
         open
     }
 
-    /// Whether the clipboard, now at `count`, holds what was copied after the drag.
     /// Whether a copy was seen after the drag.
     pub fn has_copy(&self) -> bool {
         self.copied.is_some()
     }
 
+    /// Whether the clipboard, now at `count`, holds what was copied after the drag.
     pub fn check(&self, count: isize) -> Result<(), Stale> {
         match self.copied {
             Some(copied) if copied == count => Ok(()),
