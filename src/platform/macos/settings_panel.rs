@@ -15,9 +15,10 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSArray, NSEdgeInsets, NSObject, NSString, ns_string};
 
+use super::permissions;
 use super::status_item::IconState;
 use crate::core::settings::{GAP_STEP_MS, MAX_GAP_MS, MIN_GAP_MS, Settings};
-use crate::core::types::Status;
+use crate::core::types::{Access, Status};
 use crate::platform::{AppControl, SettingsStore};
 
 const PANEL_WIDTH: f64 = 280.0;
@@ -41,13 +42,19 @@ fn snap_gap(value: f64) -> u16 {
     MIN_GAP_MS + ((value - f64::from(MIN_GAP_MS)) / step).round() as u16 * GAP_STEP_MS
 }
 
-fn status_text(status: &Status) -> String {
-    let accessibility = if status.accessibility {
-        "granted"
-    } else {
-        "missing"
+/// `section` is the part of Privacy & Security that holds the permission.
+fn status_text(status: &Status, section: &str) -> String {
+    let access = match status.access {
+        Access::Granted => "full access granted".to_owned(),
+        Access::Limited => "limited access. Full access is required: turn on \"Control Your \
+                            Entire Mac and All Apps\" for transliterust. Conversion is off."
+            .to_owned(),
+        Access::Missing => "not granted. Add transliterust and allow full access.".to_owned(),
+        Access::TapFailed => "not granted: the keyboard cannot be watched. Allow full access, \
+                              then quit and open transliterust again."
+            .to_owned(),
     };
-    let mut lines = vec![format!("Accessibility: {accessibility}")];
+    let mut lines = vec![format!("{section}: {access}")];
     if status.secure_input {
         lines.push("Paused: secure input".into());
     }
@@ -126,7 +133,7 @@ impl PanelModel {
     pub fn view_state(&self) -> ViewState {
         let status = self.control.status();
         let settings = self.settings();
-        let mut text = status_text(&status);
+        let mut text = status_text(&status, permissions::section_name());
         if let Some(error) = self.login_error.borrow().as_ref() {
             text.push_str(&format!("\nLaunch at login failed: {error}"));
         }
@@ -135,8 +142,8 @@ impl PanelModel {
             gap_ms: settings.gap_ms,
             login_item: status.login_item,
             status_text: text,
-            show_settings_button: !status.accessibility,
-            icon: IconState::of(settings.enabled, status.accessibility, status.running),
+            show_settings_button: status.access != Access::Granted,
+            icon: IconState::of(settings.enabled, status.access),
         }
     }
 }
@@ -281,7 +288,7 @@ impl SettingsPanel {
                     mtm,
                 ),
                 NSButton::buttonWithTitle_target_action(
-                    ns_string!("Open System Settings"),
+                    &NSString::from_str(permissions::button_title()),
                     Some(object),
                     Some(sel!(openSettings:)),
                     mtm,
@@ -469,8 +476,12 @@ mod tests {
         assert!(state.show_settings_button);
         assert_eq!(state.icon, IconState::Warning);
 
-        fake.status.borrow_mut().accessibility = true;
-        fake.status.borrow_mut().running = true;
+        fake.status.borrow_mut().access = Access::Limited;
+        let state = model.view_state();
+        assert!(state.show_settings_button);
+        assert_eq!(state.icon, IconState::Warning);
+
+        fake.status.borrow_mut().access = Access::Granted;
         let state = model.view_state();
         assert!(!state.show_settings_button);
         assert_eq!(state.icon, IconState::Normal);
@@ -496,20 +507,37 @@ mod tests {
     #[test]
     fn status_line() {
         let mut status = Status {
-            accessibility: true,
+            access: Access::Granted,
             pair: Some(("ABC".into(), "Russian".into())),
             ..Status::default()
         };
         assert_eq!(
-            status_text(&status),
-            "Accessibility: granted\nLayouts: ABC - Russian"
+            status_text(&status, "Accessibility"),
+            "Accessibility: full access granted\nLayouts: ABC - Russian"
         );
-        status.accessibility = false;
+        status.access = Access::Missing;
         status.secure_input = true;
         status.pair = None;
         assert_eq!(
-            status_text(&status),
-            "Accessibility: missing\nPaused: secure input\nLayouts: no suitable pair"
+            status_text(&status, "Accessibility"),
+            "Accessibility: not granted. Add transliterust and allow full access.\n\
+             Paused: secure input\nLayouts: no suitable pair"
         );
+    }
+
+    #[test]
+    fn limited_access_and_a_failed_tap_are_explained() {
+        let text = |access| {
+            let status = Status {
+                access,
+                ..Status::default()
+            };
+            status_text(&status, "System & App Protection Override")
+        };
+        let limited = text(Access::Limited);
+        assert!(limited.contains("System & App Protection Override: limited access"));
+        assert!(limited.contains("Full access is required"));
+        assert!(limited.contains("Conversion is off"));
+        assert!(text(Access::TapFailed).contains("cannot be watched"));
     }
 }

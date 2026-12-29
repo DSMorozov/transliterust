@@ -19,7 +19,6 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use objc2_application_services::AXIsProcessTrusted;
 use objc2_core_foundation::{CFMachPort, CFRetained, CFRunLoop, kCFRunLoopDefaultMode};
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventFlags, CGEventTapCallBack, CGEventTapLocation, CGEventTapOptions,
@@ -30,6 +29,8 @@ use crate::core::types::{InputEvent, KeyClass, KeyStroke, LayoutId, Mods, SPACE_
 use crate::platform::macos::inject::{
     OWN_MARK, REPLAY_MARK, REPLAY_TEXT_MARK, Text, UserKey, post_replay,
 };
+
+use crate::platform::macos::permissions::trusted;
 
 /// Longest time user keys are held.
 pub const HOLD_LIMIT: Duration = Duration::from_millis(800);
@@ -84,7 +85,7 @@ pub enum TapError {
 impl std::fmt::Display for TapError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::NotTrusted => "the Accessibility permission is missing",
+            Self::NotTrusted => "access to all applications is not granted",
             Self::Create => "the event tap could not be created",
         })
     }
@@ -361,11 +362,6 @@ impl Drop for EventTap {
             log::error!("the event tap thread panicked");
         }
     }
-}
-
-fn trusted() -> bool {
-    // SAFETY: no arguments, callable from any thread.
-    unsafe { AXIsProcessTrusted() }
 }
 
 /// What the callbacks see; lives on the tap thread for as long as the taps.

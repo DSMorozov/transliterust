@@ -166,9 +166,8 @@ impl App {
 impl AppControl for App {
     fn status(&self) -> Status {
         Status {
-            accessibility: permissions::trusted(),
+            access: permissions::access().with_tap(self.tap_failed.get()),
             secure_input: ffi::secure_input_enabled(),
-            running: self.tap.try_borrow().is_ok_and(|tap| tap.is_some()),
             pair: self
                 .layouts
                 .pair()

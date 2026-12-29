@@ -19,6 +19,7 @@ use objc2_foundation::{
 };
 
 use super::settings_panel::{PanelModel, SettingsPanel};
+use crate::core::types::Access;
 use crate::platform::{AppControl, SettingsStore};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,27 +27,24 @@ pub enum IconState {
     Normal,
     /// Switched off: the icon is dimmed.
     Off,
-    /// The Accessibility permission is missing.
+    /// Full access is missing, limited, or the event taps could not be created.
     Warning,
-    /// Switched on and permitted, but the event taps could not be created.
-    Failed,
 }
 
 impl IconState {
     /// The missing permission wins over "off", because the user has to act on it.
-    pub fn of(enabled: bool, accessibility: bool, running: bool) -> Self {
-        match (accessibility, enabled) {
-            (false, _) => Self::Warning,
-            (true, false) => Self::Off,
-            (true, true) if !running => Self::Failed,
-            (true, true) => Self::Normal,
+    pub fn of(enabled: bool, access: Access) -> Self {
+        match (access, enabled) {
+            (Access::Granted, true) => Self::Normal,
+            (Access::Granted, false) => Self::Off,
+            _ => Self::Warning,
         }
     }
 
     fn symbol(self) -> &'static str {
         match self {
             Self::Normal | Self::Off => "keyboard",
-            Self::Warning | Self::Failed => "exclamationmark.triangle",
+            Self::Warning => "exclamationmark.triangle",
         }
     }
 
@@ -55,7 +53,6 @@ impl IconState {
             Self::Normal => "transliterust",
             Self::Off => "transliterust: off",
             Self::Warning => "transliterust: permission missing",
-            Self::Failed => "transliterust: cannot watch the keyboard",
         }
     }
 }
@@ -252,10 +249,10 @@ mod tests {
 
     #[test]
     fn three_states() {
-        assert_eq!(IconState::of(true, true, true), IconState::Normal);
-        assert_eq!(IconState::of(false, true, false), IconState::Off);
-        assert_eq!(IconState::of(true, false, false), IconState::Warning);
-        assert_eq!(IconState::of(false, false, false), IconState::Warning);
+        assert_eq!(IconState::of(true, Access::Granted), IconState::Normal);
+        assert_eq!(IconState::of(false, Access::Granted), IconState::Off);
+        assert_eq!(IconState::of(true, Access::Missing), IconState::Warning);
+        assert_eq!(IconState::of(false, Access::Missing), IconState::Warning);
     }
 
     #[test]
@@ -264,9 +261,10 @@ mod tests {
     }
 
     #[test]
-    fn taps_that_cannot_be_created_show() {
-        assert_eq!(IconState::of(true, true, false), IconState::Failed);
-        assert_ne!(IconState::Failed.symbol(), IconState::Normal.symbol());
+    fn limited_access_and_a_failed_tap_warn() {
+        for access in [Access::Limited, Access::TapFailed] {
+            assert_eq!(IconState::of(true, access), IconState::Warning);
+        }
     }
 
     #[test]

@@ -152,14 +152,67 @@ pub enum Plan {
     },
 }
 
+/// Whether the application may watch and change the input of every application.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Access {
+    Granted,
+    /// Allowed to control some applications only, which is not enough for the event taps.
+    Limited,
+    #[default]
+    Missing,
+    /// The system reports full access, but the event taps could not be created.
+    TapFailed,
+}
+
+impl Access {
+    /// `any`: trusted for at least one application. `all`: trusted for all of them, or
+    /// `None` on systems without that distinction (before macOS 27.3).
+    pub fn of(any: bool, all: Option<bool>) -> Self {
+        match (any, all) {
+            (_, Some(true)) | (true, None) => Self::Granted,
+            (true, Some(false)) => Self::Limited,
+            (false, _) => Self::Missing,
+        }
+    }
+
+    /// A tap that cannot be created means the access is not really there.
+    pub fn with_tap(self, failed: bool) -> Self {
+        match self {
+            Self::Granted if failed => Self::TapFailed,
+            other => other,
+        }
+    }
+}
+
 /// State shown in the settings panel.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Status {
-    pub accessibility: bool,
+    pub access: Access,
     pub secure_input: bool,
-    /// The event taps are in place.
-    pub running: bool,
     /// Names of the two layouts in use.
     pub pair: Option<(String, String)>,
     pub login_item: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_access_to_all_applications_is_granted() {
+        assert_eq!(Access::of(true, Some(true)), Access::Granted);
+        assert_eq!(Access::of(true, Some(false)), Access::Limited);
+        assert_eq!(Access::of(false, Some(false)), Access::Missing);
+        // Before macOS 27.3 there is one answer only.
+        assert_eq!(Access::of(true, None), Access::Granted);
+        assert_eq!(Access::of(false, None), Access::Missing);
+    }
+
+    #[test]
+    fn a_failed_tap_withdraws_granted_only() {
+        assert_eq!(Access::Granted.with_tap(true), Access::TapFailed);
+        assert_eq!(Access::Granted.with_tap(false), Access::Granted);
+        assert_eq!(Access::Limited.with_tap(true), Access::Limited);
+        assert_eq!(Access::Missing.with_tap(true), Access::Missing);
+    }
 }
