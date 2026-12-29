@@ -39,6 +39,18 @@ pub fn input_field(screen: &str) -> Option<Vec<String>> {
     Some(field)
 }
 
+/// Characters in a row of the input field: the line under it spans the terminal, and the
+/// field is indented.
+pub fn width(screen: &str) -> usize {
+    screen
+        .lines()
+        .filter(|row| is_rule(row))
+        .map(|row| row.trim_end().chars().count())
+        .max()
+        .unwrap_or(0)
+        .saturating_sub(INDENT.len())
+}
+
 /// Whether the screen shows that keys are taken as commands (vim mode). Only what is visible
 /// can be told.
 pub fn vim_commands(screen: &str) -> bool {

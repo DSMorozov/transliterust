@@ -73,6 +73,8 @@ const SETTLE: Duration = Duration::from_millis(50);
 const AFTER_KEY: Duration = Duration::from_millis(30);
 /// Typed at the end of the input to see where it ends, and erased again.
 const MARKER: char = '.';
+/// Most Left arrows sent to turn back; 142 were measured.
+const MAX_STEPS: usize = 200;
 
 /// The application in front.
 #[derive(Debug, Default)]
@@ -137,6 +139,8 @@ enum Before {
 #[derive(Clone, Debug)]
 struct Field {
     rows: Vec<String>,
+    /// Characters in a row of it.
+    width: usize,
     /// The program takes keys as commands.
     vim: bool,
 }
@@ -1049,6 +1053,7 @@ where
         let rows = claude_prompt::input_field(&text)?;
         Some(Field {
             rows: shown(&rows),
+            width: claude_prompt::width(&text),
             vim: claude_prompt::vim_commands(&text),
         })
     }
@@ -1058,7 +1063,8 @@ where
     fn read_dragged_field(&self) -> bool {
         let dragged_in = {
             let line = self.shared.line();
-            let waiting = matches!(line.before, Before::Wanted) && line.live;
+            // Also after Cmd+C: the typed line is then compared with it.
+            let waiting = matches!(line.before, Before::Wanted);
             let copied = line.drag.is_some_and(|watch| watch.has_copy());
             if !(waiting && copied) {
                 return false;
@@ -1290,14 +1296,7 @@ where
                             Some(Rule::LiveAmbiguous)
                         }
                         (Some(field), Some(area)) => {
-                            return self.replace_live(
-                                job,
-                                &selected,
-                                &converted,
-                                to,
-                                area,
-                                &field.rows,
-                            );
+                            return self.replace_live(job, &selected, &converted, to, area, field);
                         }
                         _ => None,
                     }
@@ -1455,8 +1454,9 @@ where
         converted: &Converted,
         to: &LayoutMap,
         area: FieldId,
-        before: &[String],
+        field: &Field,
     ) {
+        let before = field.rows.as_slice();
         if !self.wait_new_screen(job) {
             return job.left(Rule::Changed);
         }
@@ -1467,8 +1467,8 @@ where
         self.injector.type_over(1, &[]);
         thread::sleep(AFTER_KEY);
         let mut removed = outcome(&self.read_field());
-        // The program may not have drawn the change yet.
-        if removed == Removed::Nothing && self.wait_new_screen(job) {
+        // The program may not have drawn the change yet, or one read went wrong.
+        if matches!(removed, Removed::Nothing | Removed::Other) && self.wait_new_screen(job) {
             removed = outcome(&self.read_field());
         }
         let put_back = |text: &str| {
@@ -1493,7 +1493,13 @@ where
                 return self.live_refusal(job, Rule::LiveNothingRemoved);
             }
             Removed::Other => {
-                let failures = self.shared.live_failures.fetch_add(1, Ordering::AcqRel) + 1;
+                // With the whole input selected nothing can have been damaged: not counted.
+                let counted = u32::from(live_field::whole(before, selected).is_none());
+                let failures = self
+                    .shared
+                    .live_failures
+                    .fetch_add(counted, Ordering::AcqRel)
+                    + counted;
                 self.drop_drag(true);
                 let rule = if failures < 2 {
                     Rule::LiveDiffers
@@ -1512,8 +1518,9 @@ where
         job.converted();
         job.left(rule);
         // A word longer than a row hides nothing at its break, which cannot be counted then.
-        let split_words = before.iter().rev().skip(1).any(|row| !row.contains(' '));
-        let steps = slot.as_ref().and_then(|slot| slot.steps_back(split_words));
+        let steps = slot
+            .as_ref()
+            .and_then(|slot| slot.steps_back(before, field.width));
         self.finish(
             job,
             Replaced {
@@ -1777,8 +1784,9 @@ where
     /// Ctrl+E (measured: artifacts/54).
     fn turn_back_live(&self, job: &Operation, last: &Replaced, live: &Live, to: &LayoutMap) {
         let here = self.screen.field(SCREEN_LIMIT) == Some(live.area);
+        let steps = live.steps.filter(|&steps| steps <= MAX_STEPS);
         let (Some(slot), Some(steps), Some(erase), true) =
-            (&live.slot, live.steps, planner::backspaces(&last.new), here)
+            (&live.slot, steps, planner::backspaces(&last.new), here)
         else {
             return self.refuse(job, Rule::TurnBackUnverified);
         };
@@ -1788,22 +1796,35 @@ where
         let marker = planner::typed_chars(&MARKER.to_string(), to);
         self.injector.type_over(0, &marker);
         thread::sleep(AFTER_KEY);
-        let field = self
-            .wait_new_screen(job)
-            .then(|| self.read_field())
-            .flatten();
-        if !self.may_go_on(job) {
-            return self.refuse(job, Rule::LiveInterrupted);
+        let expected = slot.with(&last.new);
+        let hidden = |field: &Option<Field>| {
+            let rows = &field.as_ref()?.rows;
+            live_field::hidden_blanks(rows, &expected, MARKER)
+        };
+        let read = || {
+            self.wait_new_screen(job)
+                .then(|| self.read_field())
+                .flatten()
+        };
+        let mut field = read();
+        // The program may not have drawn the marker yet, or one read went wrong.
+        if hidden(&field).is_none() {
+            field = read();
         }
-        // Without the field it is not known where the marker went: nothing more is sent.
-        let Some(field) = field else {
+        if !self.may_go_on(job) {
+            return self.refuse(job, Rule::MarkerLeft);
+        }
+        let Some(hidden) = hidden(&field) else {
+            // Erased only where it is seen: anything else might take the user's text.
+            let seen =
+                field.is_some_and(|field| live_field::shows_marker(&field.rows, &expected, MARKER));
+            if !seen {
+                return self.refuse(job, Rule::MarkerLeft);
+            }
+            self.injector.type_over(1, &[]);
             return self.refuse(job, Rule::TurnBackUnverified);
         };
         self.injector.type_over(1, &[]);
-        let expected = slot.with(&last.new);
-        let Some(hidden) = live_field::hidden_blanks(&field.rows, &expected, MARKER) else {
-            return self.refuse(job, Rule::TurnBackUnverified);
-        };
         for _ in 0..steps + hidden {
             if !self.injector.chord(Chord::Left) {
                 return job.left(Rule::Changed);
@@ -4638,23 +4659,37 @@ mod tests {
             leaves(&mut rig, &["x  y"]);
             rig
         };
-        // Other text, or the marker not at the end.
-        for screen in ["x other y.", "x пр y", "x . пр y"] {
+        let erased = acts(&["type 0 .", "type 1 ", "beep", "release"]);
+        let left = acts(&["type 0 .", "beep", "release"]);
+        const LEFT: &str = "turn_back_not_verified_marker_left_in_prompt";
+        // The marker is at the end of other text: erased. Elsewhere or not seen: left.
+        for (screen, done, rule) in [
+            ("x other y.", &erased, UNVERIFIED),
+            ("x пр y", &left, LEFT),
+            ("x . пр y", &left, LEFT),
+        ] {
             let mut rig = replaced();
             assert_eq!(
                 leaves(&mut rig, &[screen]),
-                (
-                    acts(&["type 0 .", "type 1 ", "beep", "release"]),
-                    UNVERIFIED
-                ),
+                (done.clone(), rule),
                 "{screen}"
             );
         }
         // No field: it is not known where the marker went.
         let mut rig = replaced();
         rig.worker.screen.texts.lock().unwrap().clear();
-        assert_eq!(run_selection(&mut rig), ["type 0 .", "beep", "release"]);
-        record(&rig);
+        assert_eq!(run_selection(&mut rig), left);
+        assert_eq!(record(&rig).1[3], LEFT);
+        // One bad read, then a good one.
+        let mut rig = replaced();
+        let (done, _) = leaves(&mut rig, &["x пр y", "x пр y."]);
+        assert_eq!(done[done.len() - 3], "LineEnd", "{done:?}");
+        // The marker alone on a later row: a blank at the break would not be counted.
+        let mut rig = replaced();
+        assert_eq!(
+            leaves(&mut rig, &["x пр y\n  ."]),
+            (erased.clone(), UNVERIFIED)
+        );
         // Another element: nothing at all.
         let mut rig = replaced();
         at_field(&rig, 8);
@@ -4762,6 +4797,81 @@ mod tests {
         dragged(&mut rig);
         program_copies(&rig, "hb", None);
         assert_eq!(run_selection(&mut rig), REPLACED);
+    }
+
+    #[test]
+    fn the_whole_input_is_converted_and_turned_back() {
+        for (field, converted, original) in [
+            ("gh", "type 0 пр", "type 2 gh"),
+            ("gh hb bg", "type 0 пр ри ип", "type 8 gh hb bg"),
+        ] {
+            for emptied in ["", "Try \"fix lint errors\""] {
+                let mut rig = live(field, field);
+                assert_eq!(
+                    leaves(&mut rig, &[emptied]),
+                    (replacing(converted), REPLACED_LIVE),
+                    "{field} {emptied:?}"
+                );
+                let shown = format!("{}.", &converted["type 0 ".len()..]);
+                assert_eq!(
+                    leaves(&mut rig, &[&shown]).0,
+                    [
+                        "type 0 .", "type 1 ", original, "LineEnd", "select 1", "release"
+                    ]
+                );
+            }
+        }
+        // No field at all: the sound, and never the latch.
+        let mut rig = live("gh", "gh");
+        for _ in 0..3 {
+            rig.engine.layouts.current.store(EN.0, Ordering::Release);
+            drag_again(&mut rig, "gh", "gh");
+            rig.worker.screen.texts.lock().unwrap().clear();
+            sound_after_backspace(&mut rig, DIFFERS);
+        }
+        assert!(!rig.shared().live_off());
+    }
+
+    #[test]
+    fn one_bad_read_after_the_backspace_is_read_again() {
+        let mut rig = live("x gh y", "gh");
+        assert_eq!(leaves(&mut rig, &["half drawn", "x  y"]).1, REPLACED_LIVE);
+        // No field in the first frame.
+        rig.engine.layouts.current.store(EN.0, Ordering::Release);
+        drag_again(&mut rig, "x gh y", "gh");
+        on_screen(&rig, &["x  y"]);
+        rig.worker
+            .screen
+            .texts
+            .lock()
+            .unwrap()
+            .push_front("half".into());
+        assert_eq!(run_selection(&mut rig), replacing("type 0 пр"));
+    }
+
+    #[test]
+    fn a_full_row_behind_the_word_refuses_turning_back() {
+        // The rule line of the fake screen is 40 wide, so a row holds 38.
+        let long = "b".repeat(37);
+        let field = format!("x gh {long}\n  bb");
+        let mut rig = live(&field, "gh");
+        leaves(&mut rig, &[&format!("x  {long}\n  bb")]);
+        sound(&mut rig, UNVERIFIED);
+    }
+
+    /// Cmd+C before the field could be read: it is still read, and compared.
+    #[test]
+    fn a_quick_cmd_c_does_not_skip_the_check_of_the_field() {
+        let mut rig = prompt(GHOSTTY);
+        at_field(&rig, 7);
+        on_screen(&rig, &["gh hbgh /tmp/a"]);
+        dragged(&mut rig);
+        program_copies(&rig, "hb", None);
+        serve(&mut rig);
+        key_event(&mut rig, 8, KeyClass::Copy);
+        serve(&mut rig);
+        program_copies(&rig, "hb", None);
+        sound(&mut rig, "screen_text_does_not_end_with_typed_keys");
     }
 
     /// Keys typed while the operation runs are held, and re-posted once it is done: they go

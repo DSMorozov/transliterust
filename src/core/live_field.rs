@@ -37,9 +37,16 @@ impl Slot {
 
     /// Left arrow presses from the end of the text to the end of what stands in this place;
     /// `None` if a break may hide no blank and so cannot be counted.
-    pub fn steps_back(&self, rows_with_no_blank: bool) -> Option<usize> {
-        let uncounted = rows_with_no_blank && self.suffix.contains(&None);
-        (!uncounted).then_some(self.suffix.len())
+    /// A break after a row filled to the `width` of the field may be inside a word, where it
+    /// hides nothing: then they are not counted either.
+    pub fn steps_back(&self, rows: &[String], width: usize) -> Option<usize> {
+        let breaks = self.suffix.iter().filter(|c| c.is_none()).count();
+        let before_them = rows.len().saturating_sub(breaks + 1)..rows.len().saturating_sub(1);
+        // One short of the width: the program may keep the last column for the cursor.
+        let full = rows[before_them]
+            .iter()
+            .any(|row| row.chars().count() + 1 >= width);
+        (!full).then_some(self.suffix.len())
     }
 }
 
@@ -155,14 +162,39 @@ fn outcomes(before: &[String], copied: &str) -> Outcomes {
     }
 }
 
+/// Every break taken for the blank that the program dropped there.
+fn blanks(text: &[Option<char>]) -> Text {
+    text.iter().map(|c| c.or(Some(' '))).collect()
+}
+
+/// Where `copied` stands, if it is all that the field shows: blanks aside, removing it leaves
+/// nothing, and the program then shows whatever it shows in an empty input.
+pub fn whole(rows: &[String], copied: &str) -> Option<Slot> {
+    let mut found = places(rows, copied);
+    let slot = (found.len() == 1).then(|| found.remove(0))?;
+    let blank = |text: &Text| text.iter().all(|c| c.is_none_or(|c| c == ' '));
+    (blank(&slot.prefix) && blank(&slot.suffix)).then_some(slot)
+}
+
 /// Whether, for this field and copy, a removal of the selection can be told from the removal of
-/// one character or of nothing. If not, no Backspace may be sent.
+/// one character or of nothing, and with the blank behind it from without. If not, no
+/// Backspace may be sent.
 pub fn tellable(before: &[String], copied: &str) -> bool {
     let all = outcomes(before, copied);
     let now = text(before);
-    all.selection.iter().chain(&all.and_blank).all(|(kept, _)| {
+    let visible = all.selection.iter().chain(&all.and_blank).all(|(kept, _)| {
         !same(kept, &now) && all.last.as_ref().is_none_or(|(last, _)| !same(kept, last))
-    })
+    });
+    let apart = all.selection.iter().all(|(without, _)| {
+        all.and_blank
+            .iter()
+            .all(|(with, _)| !same(&blanks(without), &blanks(with)))
+    });
+    // A drag may take two blanks behind the word, which is not one of the known results.
+    let two_blanks = places(before, copied)
+        .iter()
+        .any(|place| place.suffix.starts_with(&[Some(' '), Some(' ')]));
+    visible && apart && !two_blanks
 }
 
 /// `before` and `after`: the rows of the field around one Backspace; `copied` is what the drag
@@ -177,7 +209,13 @@ pub fn removed(before: &[String], copied: &str, after: &[String]) -> Removed {
     }
     let all = outcomes(before, copied);
     let after = text(after);
-    let blanks = |text: &Text| -> Text { text.iter().map(|c| c.or(Some(' '))).collect() };
+    // Nothing else is in the input: whatever it shows now, unless one character went.
+    if let Some(slot) = whole(before, copied) {
+        return match all.last {
+            Some((kept, c)) if same(&kept, &after) => Removed::LastCharacter(c),
+            _ => Removed::Selection(Some(slot)),
+        };
+    }
     // A break is first taken for the blank that the program dropped there (measured), in
     // both fields; then only in the field before; then nothing is assumed.
     for (exact_before, exact_after) in [(true, true), (true, false), (false, false)] {
@@ -215,11 +253,20 @@ pub fn removed(before: &[String], copied: &str, after: &[String]) -> Removed {
     Removed::Other
 }
 
+/// Whether the field ends with `marker` as something that is not part of `expected`.
+pub fn shows_marker(rows: &[String], expected: &[Option<char>], marker: char) -> bool {
+    rows.last().is_some_and(|row| row.ends_with(marker)) && !same(&text(rows), expected)
+}
+
 /// The rows of the field after `marker` was typed at its end: the number of blanks before it
 /// that the screen does not show without it. `None` if the marker is not at the end, or the
 /// rest is not `expected`.
 pub fn hidden_blanks(rows: &[String], expected: &[Option<char>], marker: char) -> Option<usize> {
     let mut rows = rows.to_vec();
+    // Alone on a later row: a blank before it may have been dropped at the break.
+    if rows.len() > 1 && rows.last()?.chars().eq([marker]) {
+        return None;
+    }
     let last = rows.last_mut()?;
     let kept = last.strip_suffix(marker)?;
     let shown = kept.chars().rev().take_while(|&c| c == ' ').count();
@@ -318,6 +365,46 @@ mod tests {
         assert_eq!(told(&["gh b"], " b", &["gh"]), ("other", None));
         // An empty last line.
         assert_eq!(told(&["gh", ""], "gh", &["gh", ""]), ("other", None));
+    }
+
+    #[test]
+    fn the_whole_input_is_removed_whatever_is_shown_then() {
+        for after in [&[""][..], &["Try \"fix lint errors\""], &["x"]] {
+            assert_eq!(
+                told(&["gh hb bg"], "gh hb bg", after),
+                ("selection", Some(0)),
+                "{after:?}"
+            );
+        }
+        assert_eq!(told(&["gh"], "gh", &["g"]), ("last", None));
+        assert_eq!(told(&["gh"], "gh", &["gh"]), ("nothing", None));
+        assert!(whole(&rows(&["x gh"]), "gh").is_none());
+    }
+
+    #[test]
+    fn removals_that_look_alike_are_said_beforehand() {
+        // With the blank behind the first, or the last one alone.
+        assert!(!tellable(&rows(&["a hb hb"]), "hb"));
+        assert!(!tellable(&rows(&["a hb  c"]), "hb"));
+        assert!(tellable(&rows(&["a hb c hb d"]), "hb"));
+    }
+
+    #[test]
+    fn a_marker_on_a_row_of_its_own_and_a_full_row_are_not_counted() {
+        let expected = text(&rows(&["gh hb "]));
+        assert_eq!(hidden_blanks(&rows(&["gh hb", "."]), &expected, '.'), None);
+        assert!(shows_marker(&rows(&["gh hb", "."]), &expected, '.'));
+        let ending = text(&rows(&["gh."]));
+        assert!(!shows_marker(&rows(&["gh."]), &ending, '.'));
+        let slot = Slot {
+            prefix: Vec::new(),
+            suffix: text(&rows(&[" abcdefg", "hij"])),
+        };
+        let field = rows(&["gh abcdefg", "hij"]);
+        assert_eq!(slot.steps_back(&field, 40), Some(12));
+        for width in [10, 11] {
+            assert_eq!(slot.steps_back(&field, width), None, "{width}");
+        }
     }
 
     #[test]

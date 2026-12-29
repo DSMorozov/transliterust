@@ -147,6 +147,8 @@ names!(
         LiveInterrupted = "live_selection_interrupted_after_backspace",
         LiveDiffers = "live_selection_result_differs",
         LiveDisabled = "live_selection_result_differs_twice_method_switched_off",
+        /// The "." typed to check the field before turning back may still be in the input.
+        MarkerLeft = "turn_back_not_verified_marker_left_in_prompt",
         ScreenTailDiffers = "screen_text_does_not_end_with_typed_keys",
         LiveOff = "live_selection_switched_off_after_failed_check",
         /// VS Code family, a copy without the editor's note.
