@@ -33,6 +33,7 @@ const LINE_COPY_EDITORS: &[&str] = &[
     "com.todesktop.230313mzl4w4u92", // Cursor
     "com.sublimetext.4",
     "dev.zed.Zed",
+    "com.google.android.studio",
 ];
 
 /// Prefix of the JetBrains editors, which also copy the whole line.
@@ -61,6 +62,61 @@ pub fn classify(bundle_id: &str) -> AppKind {
     } else {
         AppKind::Ordinary
     }
+}
+
+const VSCODE_FAMILY: &[&str] = &[
+    "com.microsoft.VSCode",
+    "com.microsoft.VSCodeInsiders",
+    "com.vscodium",
+    "com.todesktop.230313mzl4w4u92", // Cursor
+];
+
+/// Their copies carry a note that tells an editor selection from everything else.
+pub fn is_vscode_family(bundle_id: &str) -> bool {
+    VSCODE_FAMILY.contains(&bundle_id)
+}
+
+/// Copies the current line, without a line break, when nothing is selected.
+pub fn copies_line_without_break(bundle_id: &str) -> bool {
+    bundle_id == "md.obsidian"
+}
+
+/// Password managers, and remote desktops where Cmd+C reaches the other computer as an
+/// interrupt: nothing is read or copied there.
+const NEVER_COPY: &[&str] = &[
+    "org.keepassxc.keepassxc",
+    "com.1password.1password",
+    "com.agilebits.onepassword7",
+    "com.bitwarden.desktop",
+    "com.apple.Passwords",
+    "com.apple.keychainaccess",
+    "com.philandro.anydesk",
+    "com.teamviewer.TeamViewer",
+    "com.microsoft.rdc.macos",
+    "com.realvnc.vncviewer",
+    "com.parallels.desktop.console",
+    "com.vmware.fusion",
+];
+
+pub fn never_copies(bundle_id: &str) -> bool {
+    NEVER_COPY.contains(&bundle_id)
+}
+
+/// A copy of a clicked cell is not selected text.
+const SPREADSHEETS: &[&str] = &[
+    "com.microsoft.Excel",
+    "com.apple.iWork.Numbers",
+    "org.libreoffice.script",
+    "com.kingsoft.wpsoffice.mac",
+];
+
+pub fn is_spreadsheet(bundle_id: &str) -> bool {
+    SPREADSHEETS.contains(&bundle_id)
+}
+
+/// One Backspace may remove several characters of indentation here.
+pub fn is_code_editor(bundle_id: &str) -> bool {
+    classify(bundle_id) == AppKind::LineCopyEditor || OTHER_CODE_EDITORS.contains(&bundle_id)
 }
 
 /// Code editors that are otherwise like any native application.

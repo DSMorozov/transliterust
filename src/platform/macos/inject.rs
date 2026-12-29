@@ -202,8 +202,9 @@ impl Injector for MacInjector {
         post_own(&type_over_posts(erase, out));
     }
 
-    fn chord(&self, chord: Chord) {
+    fn chord(&self, chord: Chord) -> bool {
         post_own(&chord_posts(chord));
+        true
     }
 }
 

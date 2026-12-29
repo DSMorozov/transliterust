@@ -17,6 +17,19 @@ use crate::platform::{ScreenReader, SelectionReader};
 /// gives millions of characters.
 pub(crate) const MAX_SELECTION_UNITS: usize = 100_000;
 
+/// Roles that never take text. Others, such as a web area, may or may not.
+const NOT_EDITABLE: [&str; 9] = [
+    "AXStaticText",
+    "AXList",
+    "AXTable",
+    "AXOutline",
+    "AXRow",
+    "AXCell",
+    "AXButton",
+    "AXImage",
+    "AXLink",
+];
+
 /// A timeout of zero would mean the system default of several seconds.
 const MIN_TIMEOUT: Duration = Duration::from_millis(10);
 
@@ -32,10 +45,14 @@ impl SelectionReader for AxSelection {
         }
     }
 
-    fn focus_label(&self, limit: Duration) -> Option<String> {
+    fn editable(&self, limit: Duration) -> Option<bool> {
         let focused = focused_element(limit)?;
-        let value = attribute(&focused, "AXDescription").ok()?;
-        Some(value.downcast::<CFString>().ok()?.to_string())
+        if settable(&focused, "AXSelectedText") || settable(&focused, "AXValue") {
+            return Some(true);
+        }
+        let role = attribute(&focused, "AXRole").ok()?;
+        let role = role.downcast::<CFString>().ok()?.to_string();
+        NOT_EDITABLE.contains(&role.as_str()).then_some(false)
     }
 }
 
@@ -88,6 +105,14 @@ fn read_at_cursor(units: usize, limit: Duration) -> AtCursor {
         before: text_before(&focused, range.location, units),
         ..AtCursor::default()
     }
+}
+
+fn settable(element: &AXUIElement, name: &'static str) -> bool {
+    let name = CFString::from_static_str(name);
+    let mut answer = 0;
+    // SAFETY: `answer` is a valid place for the result.
+    let error = unsafe { element.is_attribute_settable(&name, NonNull::from(&mut answer)) };
+    error == AXError::Success && answer != 0
 }
 
 /// The focused element, with the rest of `limit` as its timeout.

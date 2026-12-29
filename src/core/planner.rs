@@ -24,27 +24,57 @@ pub fn plan(line: &LineSnapshot, _app: AppKind, selection: Probe, pair: &LayoutP
     }
 }
 
-/// What is really selected, from the copy made with Cmd+C. `answered_empty`: Accessibility had
-/// said that nothing is selected.
+/// What the application and Accessibility say about a copy made with Cmd+C.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CopyFacts {
+    /// An editor of the VS Code family: only its editor copies carry a note.
+    pub vscode: bool,
+    /// Copies the current line without a line break when nothing is selected.
+    pub bare_line_copy: bool,
+    /// Accessibility reports a selected range, so the copy is that selection.
+    pub selected: bool,
+}
+
+/// Whether the text at the cursor shows that nothing is selected: a cursor without a range and
+/// visible text before it. Hidden input fields (web editors, canvas documents) report nothing
+/// or only blanks, which proves nothing.
+pub fn cursor_without_selection(at: &AtCursor) -> bool {
+    !at.selected
+        && at.before.as_deref().is_some_and(|text| {
+            text.chars()
+                .any(|c| !c.is_whitespace() && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{feff}'))
+        })
+}
+
+/// What is really selected, from the copy made with Cmd+C. `Unavailable` asks for the sound.
 ///
-/// Code editors copy the whole line when nothing is selected. Their own note about it decides
-/// where there is one; without it a single line ending in a line break counts as "nothing
-/// selected", in the listed editors and in unlisted native applications that contradict
-/// Accessibility.
-pub fn selected_text(copied: Copied, app: AppKind, answered_empty: bool) -> Probe {
+/// Many editors copy the whole line when nothing is selected. Without proof of a selection, a
+/// single line that ends in a line break (or, in some, any single line) may be that line: it is
+/// left alone. In the VS Code family a copy without the editor note comes from the terminal or
+/// another place where pasting would not replace it.
+pub fn selected_text(copied: Copied, facts: CopyFacts) -> Probe {
     let Probe::Text(text) = copied.probe else {
         return copied.probe;
     };
-    let whole_line = text
-        .strip_suffix('\n')
-        .map(|line| line.strip_suffix('\r').unwrap_or(line))
-        .is_some_and(|line| !line.contains(['\n', '\r']));
-    let line_copy = app == AppKind::LineCopyEditor || (app == AppKind::Ordinary && answered_empty);
     match copied.from_empty_selection {
-        Some(true) => Probe::Empty,
-        None if whole_line && line_copy => Probe::Empty,
-        _ => Probe::Text(text),
+        Some(true) => return Probe::Empty,
+        Some(false) => return Probe::Text(text),
+        None => {}
     }
+    if text.trim().is_empty() {
+        return Probe::Empty;
+    }
+    if facts.vscode {
+        return Probe::Unavailable;
+    }
+    let line = text.strip_suffix(['\n', '\r']).unwrap_or(&text);
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    let one_line = !line.contains(['\n', '\r']);
+    let has_break = line.len() < text.len();
+    if !facts.selected && one_line && (has_break || facts.bare_line_copy) {
+        return Probe::Unavailable;
+    }
+    Probe::Text(text)
 }
 
 /// The terminal rule, the one place to change after further measurements: in which terminals
@@ -56,22 +86,14 @@ pub fn terminal_replaces(bundle_id: &str) -> bool {
     bundle_id == "com.mitchellh.ghostty"
 }
 
-/// The integrated terminal of an editor of the VS Code family cannot be told from the editor by
-/// the application. Its copies carry no editor note and its input is described as a terminal.
-/// A selection there is visual only: pasting would insert at the cursor, so it is refused.
-/// Not measured: if the description differs, the text is pasted at the cursor.
-pub fn is_editor_terminal(app: AppKind, note: Option<bool>, focus_label: Option<&str>) -> bool {
-    app == AppKind::LineCopyEditor
-        && note.is_none()
-        && focus_label.is_some_and(|label| label.starts_with("Terminal"))
-}
-
 /// Text to put in place of a selection (or to insert), typed or pasted.
-pub fn insert(text: String, app: AppKind, to: &LayoutMap) -> Plan {
+pub fn insert(text: String, app: AppKind, to: &LayoutMap, can_type: bool) -> Plan {
     // A typed line break could send a message, a typed bracket wraps the selection, and a
-    // page that is not editable takes typed letters as shortcuts.
-    let paste =
-        app == AppKind::Browser || text.chars().count() > TYPE_LIMIT || !can_be_typed(&text);
+    // place that is not editable takes typed letters as commands.
+    let paste = !can_type
+        || app == AppKind::Browser
+        || text.chars().count() > TYPE_LIMIT
+        || !can_be_typed(&text);
     if paste {
         Plan::Paste { text, to: to.id }
     } else {
@@ -158,21 +180,28 @@ pub fn backspaces(text: &str) -> Option<usize> {
 
 /// Whether the replaced text `new` may be erased, given what stands at the cursor. Returns the
 /// number of Backspaces.
-pub fn turn_back(new: &str, app: AppKind, at: &AtCursor) -> Option<usize> {
+///
+/// The count is exact where the text is seen before the cursor. Where it is not seen, or one
+/// Backspace may remove an indentation step (`code_editor`), only one line that does not start
+/// with a blank is erased.
+pub fn turn_back(new: &str, app: AppKind, code_editor: bool, at: &AtCursor) -> Option<usize> {
     let count = backspaces(new)?;
+    let one_line = !new.contains(['\n', '\r']) && !new.starts_with(char::is_whitespace);
     if !reads_screen(app) {
-        return Some(count);
+        return one_line.then_some(count);
     }
     if at.selected {
         return None;
     }
     match at.before.as_deref().filter(|text| !text.is_empty()) {
-        Some(before) => comparable(before)
-            .ends_with(&comparable(new))
+        Some(before) => (comparable(before).ends_with(&comparable(new))
+            && (one_line || !code_editor))
             .then_some(count),
-        None if app == AppKind::Ordinary && new.ends_with(char::is_whitespace) => None,
-        None if at.unsure && new.contains(char::is_whitespace) => None,
-        None => Some(count),
+        // Web-based applications reshape pasted text; with nothing to see, nothing is erased.
+        None if app == AppKind::WebBased || (at.unsure && new.contains(char::is_whitespace)) => {
+            None
+        }
+        None => (one_line && !new.ends_with(char::is_whitespace)).then_some(count),
     }
 }
 
@@ -472,8 +501,9 @@ mod tests {
             assert_eq!(checked(&[5, 4, SPACE_CODE], app, &unknown), None, "{app:?}");
             // A word without a space after it cannot have been corrected yet.
             assert_eq!(checked(&[5, 4], app, &unknown), Some(2));
-            assert_eq!(turn_back("a b", app, &unknown), None);
-            assert_eq!(turn_back("ab", app, &unknown), Some(2));
+            assert_eq!(turn_back("a b", app, false, &unknown), None);
+            let expected = (app == AppKind::Browser).then_some(2);
+            assert_eq!(turn_back("ab", app, false, &unknown), expected);
         }
     }
 
@@ -551,24 +581,46 @@ mod tests {
     }
 
     #[test]
-    fn a_copied_whole_line_is_not_a_selection_in_code_editors() {
-        use AppKind::{Browser, LineCopyEditor, Ordinary, WebBased};
-        let is = |text: &str, note, app, empty| {
-            selected_text(copied(text, note), app, empty) != Probe::Empty
+    fn a_copy_that_may_be_the_current_line_is_not_a_selection() {
+        let plain = CopyFacts::default();
+        let vscode = CopyFacts {
+            vscode: true,
+            ..plain
         };
-        assert!(!is("let a = 1;\n", None, LineCopyEditor, true));
-        assert!(!is("let a = 1;\r\n", None, LineCopyEditor, false));
-        assert!(!is("\n", None, LineCopyEditor, true));
-        assert!(is("ghbdtn", None, LineCopyEditor, true));
-        assert!(is("a\nb\n", None, LineCopyEditor, true));
-        // The note of the editor decides, whatever the text looks like.
-        assert!(is("ghbdtn\n", Some(false), LineCopyEditor, true));
-        assert!(!is("a\nb\n", Some(true), LineCopyEditor, true));
-        // A whole line selected elsewhere is a selection.
-        assert!(is("ghbdtn\n", None, Browser, true));
-        assert!(is("ghbdtn\n", None, WebBased, true));
-        assert!(is("ghbdtn\n", None, Ordinary, false));
-        assert!(!is("ghbdtn\n", None, Ordinary, true));
+        let bare = CopyFacts {
+            bare_line_copy: true,
+            ..plain
+        };
+        let is = |text: &str, note, facts| selected_text(copied(text, note), facts);
+        let text = |t: &str| Probe::Text(t.into());
+        // A line with its break may be the line at the cursor, in any application.
+        assert_eq!(is("gh gh\n", None, plain), Probe::Unavailable);
+        assert_eq!(is("gh gh\r\n", None, plain), Probe::Unavailable);
+        assert_eq!(is("\n", None, plain), Probe::Empty);
+        assert_eq!(is("gh", None, plain), text("gh"));
+        assert_eq!(is("gh\ngh", None, plain), text("gh\ngh"));
+        // Some copy the line without its break.
+        assert_eq!(is("gh", None, bare), Probe::Unavailable);
+        // A reported selected range is proof.
+        let proven = CopyFacts {
+            selected: true,
+            ..bare
+        };
+        assert_eq!(is("gh\n", None, proven), text("gh\n"));
+        // VS Code: only an editor copy, which says so itself.
+        assert_eq!(is("gh\n", Some(false), vscode), text("gh\n"));
+        assert_eq!(is("a\nb\n", Some(true), vscode), Probe::Empty);
+        assert_eq!(is("gh", None, vscode), Probe::Unavailable);
+        assert_eq!(is("rm -rf x\nls", None, vscode), Probe::Unavailable);
+    }
+
+    #[test]
+    fn only_a_cursor_with_visible_text_before_it_proves_no_selection() {
+        assert!(cursor_without_selection(&at(Some("ab "), false)));
+        assert!(!cursor_without_selection(&at(Some("ab"), true)));
+        for before in [None, Some(""), Some(" \n"), Some("\u{200b}")] {
+            assert!(!cursor_without_selection(&at(before, false)), "{before:?}");
+        }
     }
 
     #[test]
@@ -576,7 +628,7 @@ mod tests {
         let pair = pair();
         let typed = |text: &str, app| {
             matches!(
-                insert(text.into(), app, &pair.second),
+                insert(text.into(), app, &pair.second, true),
                 Plan::TypeOver { erase: 0, .. }
             )
         };
@@ -589,6 +641,11 @@ mod tests {
             assert!(!typed(text, AppKind::Ordinary), "{text:?}");
         }
         assert!(!typed("привет", AppKind::Browser));
+        // Not known to be editable: pasted, never typed.
+        assert!(matches!(
+            insert("a".into(), AppKind::Ordinary, &pair.second, false),
+            Plan::Paste { .. }
+        ));
         // Keys of the target layout where it has them.
         let out = typed_chars("п🙂", &pair.second);
         assert_eq!((out[0].code, out[1].code), (Some(5), None));
@@ -614,13 +671,6 @@ mod tests {
     fn only_ghostty_replaces_a_terminal_selection() {
         assert!(terminal_replaces("com.mitchellh.ghostty"));
         assert!(!terminal_replaces("com.apple.Terminal"));
-        let editor = AppKind::LineCopyEditor;
-        let label = Some("Terminal 1, zsh");
-        assert!(is_editor_terminal(editor, None, label));
-        assert!(!is_editor_terminal(editor, Some(false), label));
-        assert!(!is_editor_terminal(editor, None, Some("notes.md")));
-        assert!(!is_editor_terminal(editor, None, None));
-        assert!(!is_editor_terminal(AppKind::Ordinary, None, label));
     }
 
     #[test]
@@ -632,13 +682,32 @@ mod tests {
         assert_eq!(backspaces(&"a".repeat(TURN_BACK_LIMIT + 1)), None);
 
         let app = AppKind::Ordinary;
-        assert_eq!(turn_back("a\nb", app, &at(Some("x a\nb"), false)), Some(3));
-        assert_eq!(turn_back("ab", app, &at(Some("a b"), false)), None);
-        assert_eq!(turn_back("ab", app, &at(Some("ab"), true)), None);
-        assert_eq!(turn_back("ab", app, &at(None, false)), Some(2));
-        assert_eq!(turn_back("ab ", app, &at(None, false)), None);
+        let back = |new: &str, app, code, before, selected| {
+            turn_back(new, app, code, &at(before, selected))
+        };
+        assert_eq!(back("a\nb", app, false, Some("x a\nb"), false), Some(3));
+        assert_eq!(back("ab", app, false, Some("a b"), false), None);
+        assert_eq!(back("ab", app, false, Some("ab"), true), None);
+        assert_eq!(back("ab", app, false, None, false), Some(2));
+        assert_eq!(back("ab ", app, false, None, false), None);
+        // Not seen: one line only, without leading blanks.
+        for new in ["a\nb", "  ab"] {
+            assert_eq!(back(new, app, false, None, false), None, "{new:?}");
+            assert_eq!(
+                back(new, AppKind::Browser, false, None, false),
+                None,
+                "{new:?}"
+            );
+        }
+        assert_eq!(back("ab", AppKind::WebBased, false, None, false), None);
+        // One Backspace may remove an indentation step in code editors.
+        let indented = "a\n    b";
+        let editor = AppKind::LineCopyEditor;
+        assert_eq!(back(indented, editor, true, None, false), None);
+        assert_eq!(back(indented, app, true, Some(indented), false), None);
+        assert_eq!(back("a b", editor, true, None, false), Some(3));
         assert_eq!(
-            turn_back("ab ", AppKind::Terminal, &at(Some("$"), false)),
+            back("ab ", AppKind::Terminal, false, Some("$"), false),
             Some(3)
         );
     }

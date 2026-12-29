@@ -37,14 +37,15 @@ pub trait LayoutProvider {
 
 pub trait Injector {
     fn type_over(&self, erase: usize, out: &[OutChar]);
-    fn chord(&self, chord: Chord);
+    /// False if the shortcut was not sent: the operation may no longer change anything.
+    fn chord(&self, chord: Chord) -> bool;
 }
 
 pub trait SelectionReader {
     fn read(&self, limit: Duration) -> Probe;
 
-    /// The description of the focused element, if it has one.
-    fn focus_label(&self, _limit: Duration) -> Option<String> {
+    /// Whether text can be put into the focused element; `None` if that cannot be told.
+    fn editable(&self, _limit: Duration) -> Option<bool> {
         None
     }
 }
@@ -62,6 +63,13 @@ pub trait ScreenReader {
 pub trait Clipboard {
     fn copy_selection(&self, injector: &dyn Injector) -> Copied;
     fn paste(&self, text: &str, injector: &dyn Injector) -> Pasted;
+
+    /// Carries on a late copy or paste for a moment; true while something is still awaited.
+    /// `user_acted`: the user has since clicked or used a shortcut, so a change of the
+    /// clipboard may be the user's own.
+    fn follow_up(&self, _user_acted: bool) -> bool {
+        false
+    }
 }
 
 /// A short system sound: the selection cannot be replaced.

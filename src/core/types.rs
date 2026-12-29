@@ -136,6 +136,8 @@ pub enum Pasted {
     NotFetched,
     /// The clipboard could not be saved or written; no shortcut was sent.
     NoClipboard,
+    /// The shortcut was not to be sent any more; nothing was changed.
+    Cancelled,
 }
 
 /// What is on screen at the cursor, as far as the application tells. The default means
