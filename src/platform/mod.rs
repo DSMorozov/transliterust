@@ -4,7 +4,9 @@ use std::time::Duration;
 
 use crate::core::layout_map::LayoutPair;
 use crate::core::settings::Settings;
-use crate::core::types::{AtCursor, Chord, KeyStroke, LayoutId, OutChar, Probe, Status};
+use crate::core::types::{
+    AtCursor, Chord, Copied, KeyStroke, LayoutId, OutChar, Pasted, Probe, Status,
+};
 
 #[cfg(target_os = "macos")]
 pub mod macos;
@@ -40,6 +42,11 @@ pub trait Injector {
 
 pub trait SelectionReader {
     fn read(&self, limit: Duration) -> Probe;
+
+    /// The description of the focused element, if it has one.
+    fn focus_label(&self, _limit: Duration) -> Option<String> {
+        None
+    }
 }
 
 pub trait ScreenReader {
@@ -48,8 +55,13 @@ pub trait ScreenReader {
 }
 
 pub trait Clipboard {
-    fn copy_selection(&self, injector: &dyn Injector) -> Probe;
-    fn paste(&self, text: &str, injector: &dyn Injector) -> bool;
+    fn copy_selection(&self, injector: &dyn Injector) -> Copied;
+    fn paste(&self, text: &str, injector: &dyn Injector) -> Pasted;
+}
+
+/// A short system sound: the selection cannot be replaced.
+pub trait Alert {
+    fn beep(&self);
 }
 
 pub trait SettingsStore {

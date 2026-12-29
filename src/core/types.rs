@@ -92,6 +92,8 @@ pub struct LineSnapshot {
     pub keys: Vec<KeyStroke>,
     /// Index in `keys` of the first key after the last boundary; 0 if there is none.
     pub boundary: usize,
+    /// Terminals only: after clicks the cursor may not be at the end of `keys`.
+    pub cursor_unsure: bool,
 }
 
 /// Answer to "is there a selection?".
@@ -101,6 +103,27 @@ pub enum Probe {
     Text(String),
     Empty,
     Unavailable,
+}
+
+/// What Cmd+C gave.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Copied {
+    /// `Empty`: no text was copied. `Unavailable`: the clipboard may not be used, or what was
+    /// copied is not text or is too long.
+    pub probe: Probe,
+    /// Set by editors of the VS Code family only: whether the copy was made with nothing
+    /// selected (they then copy the whole line).
+    pub from_empty_selection: Option<bool>,
+}
+
+/// How a paste ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pasted {
+    Done,
+    /// The shortcut was sent, but the application did not ask for the text.
+    NotFetched,
+    /// The clipboard could not be saved or written; no shortcut was sent.
+    NoClipboard,
 }
 
 /// What is on screen at the cursor, as far as the application tells. The default means

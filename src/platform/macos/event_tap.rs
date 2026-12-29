@@ -34,6 +34,8 @@ use crate::platform::macos::permissions::trusted;
 
 /// Longest time user keys are held.
 pub const HOLD_LIMIT: Duration = Duration::from_millis(800);
+/// Longest time they are held when the operation asks for more, counted from the trigger.
+pub const MAX_HOLD: Duration = Duration::from_secs(3);
 /// How often the permission is checked.
 const PERMISSION_PERIOD: Duration = Duration::from_millis(500);
 /// How often the taps are checked to be still enabled.
@@ -131,6 +133,8 @@ struct Gate {
     mode: Mode,
     /// Number of the latest hold, so that its timer cannot end a later one.
     generation: u64,
+    /// Start and end of the latest hold.
+    held: Option<(Instant, Instant)>,
 }
 
 impl Gate {
@@ -169,12 +173,35 @@ impl Gate {
     }
 
     /// Starts holding; returns the number of the hold.
-    fn hold(&mut self) -> u64 {
+    fn hold(&mut self, now: Instant) -> u64 {
         if !matches!(self.mode, Mode::Holding(_)) {
             self.mode = Mode::Holding(Vec::new());
             self.generation += 1;
+            self.held = Some((now, now + HOLD_LIMIT));
         }
         self.generation
+    }
+
+    /// Lets the current hold last `time` from now, but not beyond `MAX_HOLD` in all.
+    /// False if the keys are no longer held.
+    fn extend(&mut self, time: Duration, now: Instant) -> bool {
+        match (&self.mode, &mut self.held) {
+            (Mode::Holding(_), Some((start, end))) if now < *end => {
+                *end = (now + time).min(*start + MAX_HOLD).max(*end);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Time until hold `generation` is to be ended; `None` if it is over.
+    fn time_left(&self, generation: u64, now: Instant) -> Option<Duration> {
+        match (&self.mode, self.held) {
+            (Mode::Holding(_), Some((_, end))) if generation == self.generation => {
+                Some(end.saturating_duration_since(now))
+            }
+            _ => None,
+        }
     }
 
     /// Ends holding and returns the keys to re-post; empty if nothing is held.
@@ -243,7 +270,7 @@ impl Core {
             Some(event) => self.handler.on_event(&event, replayed),
             None => Flow::Continue,
         };
-        let started = (flow == Flow::Hold && !replayed).then(|| self.gate.hold());
+        let started = (flow == Flow::Hold && !replayed).then(|| self.gate.hold(now));
         (Verdict::Pass, started)
     }
 }
@@ -295,8 +322,14 @@ fn start_hold_timer(shared: &Arc<Shared>, generation: u64) {
     let timer = thread::Builder::new()
         .name("hold-timer".into())
         .spawn(move || {
-            thread::sleep(HOLD_LIMIT);
-            timed.release(Some(generation));
+            loop {
+                let left = timed.core().gate.time_left(generation, Instant::now());
+                match left {
+                    Some(left) if !left.is_zero() => thread::sleep(left),
+                    Some(_) => break timed.release(Some(generation)),
+                    None => break,
+                }
+            }
         });
     if timer.is_err() {
         log::warn!("no timer for held keys; not holding");
@@ -315,6 +348,13 @@ impl TapHandle {
     /// switched (50 ms after `select`). Does nothing if no keys are held.
     pub fn release(&self) {
         self.shared.release(None);
+    }
+
+    /// For an operation that needs more than `HOLD_LIMIT`: keeps the keys held for `time`
+    /// from now, at most `MAX_HOLD` in all. False if they are no longer held: the operation
+    /// must then change nothing.
+    pub fn extend(&self, time: Duration) -> bool {
+        self.shared.core().gate.extend(time, Instant::now())
     }
 
     /// Passes `FocusChanged` or `Interrupted` to the handler.
@@ -897,7 +937,7 @@ mod tests {
         let mut gate = Gate::default();
         let now = Instant::now();
         assert_eq!(gate.release(now), []);
-        gate.hold();
+        gate.hold(Instant::now());
         assert_eq!(gate.release(now), []);
         assert_eq!(gate.on_user_key(down(4), now), Verdict::Pass);
     }
@@ -906,7 +946,7 @@ mod tests {
     fn a_lost_replayed_key_does_not_block_typing() {
         let mut gate = Gate::default();
         let now = Instant::now();
-        gate.hold();
+        gate.hold(Instant::now());
         gate.on_user_key(down(4), now);
         assert_eq!(gate.release(now).len(), 1);
         let later = now + HOLD_LIMIT + Duration::from_millis(1);
@@ -917,10 +957,10 @@ mod tests {
     #[test]
     fn each_hold_has_its_own_number() {
         let mut gate = Gate::default();
-        assert_eq!(gate.hold(), 1);
-        assert_eq!(gate.hold(), 1);
+        assert_eq!(gate.hold(Instant::now()), 1);
+        assert_eq!(gate.hold(Instant::now()), 1);
         gate.release(Instant::now());
-        assert_eq!(gate.hold(), 2);
+        assert_eq!(gate.hold(Instant::now()), 2);
     }
 
     #[test]
@@ -1124,7 +1164,7 @@ mod tests {
 
     fn hold_one_key(shared: &Shared, code: u16) -> u64 {
         let mut core = shared.core();
-        let generation = core.gate.hold();
+        let generation = core.gate.hold(Instant::now());
         core.on_key(false, down(code), &[0x61], Instant::now());
         generation
     }
@@ -1165,7 +1205,7 @@ mod tests {
     fn typing_on_does_not_extend_the_wait_for_a_lost_key() {
         let mut gate = Gate::default();
         let now = Instant::now();
-        gate.hold();
+        gate.hold(Instant::now());
         gate.on_user_key(down(4), now);
         gate.release(now);
         let half = now + HOLD_LIMIT / 2;
@@ -1178,7 +1218,7 @@ mod tests {
     fn keys_typed_while_releasing_stay_in_order() {
         const KEYS: u16 = 90;
         let (shared, posted) = shared(0);
-        shared.core().gate.hold();
+        shared.core().gate.hold(Instant::now());
         let typist = {
             let shared = Arc::clone(&shared);
             thread::spawn(move || {
@@ -1211,5 +1251,27 @@ mod tests {
             CGEventType::FlagsChanged,
         ]);
         assert_eq!(keys, 1 << 10 | 1 << 11 | 1 << 12);
+    }
+
+    #[test]
+    fn a_hold_can_be_extended_but_never_without_end() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let mut gate = Gate::default();
+        assert!(!gate.extend(ms(100), start), "nothing is held");
+        let generation = gate.hold(start);
+        assert_eq!(gate.time_left(generation, start), Some(HOLD_LIMIT));
+        assert!(gate.extend(ms(2000), start + ms(100)));
+        assert_eq!(gate.time_left(generation, start + ms(100)), Some(ms(2000)));
+        // A shorter request does not end the hold earlier.
+        assert!(gate.extend(ms(1), start + ms(200)));
+        assert_eq!(gate.time_left(generation, start + ms(200)), Some(ms(1900)));
+        assert!(gate.extend(ms(60_000), start + ms(2000)));
+        let left = gate.time_left(generation, start + ms(2000));
+        assert_eq!(left, Some(MAX_HOLD - ms(2000)));
+        assert!(!gate.extend(ms(1000), start + MAX_HOLD), "too late");
+        gate.release(start + MAX_HOLD);
+        assert_eq!(gate.time_left(generation, start), None);
+        assert!(!gate.extend(ms(100), start));
     }
 }

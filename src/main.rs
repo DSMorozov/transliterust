@@ -10,12 +10,13 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
+use std::time::Duration;
 
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSPopoverDidCloseNotification,
+    NSApplication, NSApplicationActivationPolicy, NSBeep, NSPopoverDidCloseNotification,
     NSPopoverWillShowNotification,
 };
 use objc2_core_foundation::CFString;
@@ -25,6 +26,7 @@ use objc2_foundation::{
 };
 use transliterust::core::settings::Settings;
 use transliterust::core::types::{InputEvent, Status};
+use transliterust::platform::macos::clipboard::MacClipboard;
 use transliterust::platform::macos::event_tap::{EventTap, TapHandle};
 use transliterust::platform::macos::focus::{FocusWatcher, frontmost_bundle_id};
 use transliterust::platform::macos::inject::MacInjector;
@@ -34,7 +36,7 @@ use transliterust::platform::macos::selection::AxSelection;
 use transliterust::platform::macos::settings_store::DefaultsStore;
 use transliterust::platform::macos::status_item::MenuBar;
 use transliterust::platform::macos::{app_kind, autostart, ffi};
-use transliterust::platform::{AppControl, LayoutProvider, SettingsStore};
+use transliterust::platform::{Alert, AppControl, LayoutProvider, SettingsStore};
 use transliterust::worker::{Engine, Front, Job, ReleaseKeys, Shared, Worker};
 
 /// How often the taps and the current layout are checked, in case a notification was lost.
@@ -68,6 +70,18 @@ impl ReleaseKeys for CurrentTap {
         if let Some(handle) = self.get() {
             handle.release();
         }
+    }
+
+    fn extend(&self, time: Duration) -> bool {
+        self.get().is_some_and(|handle| handle.extend(time))
+    }
+}
+
+struct Beep;
+
+impl Alert for Beep {
+    fn beep(&self) {
+        NSBeep();
     }
 }
 
@@ -329,6 +343,8 @@ fn main() {
         layouts: layouts.clone(),
         injector: MacInjector::default(),
         screen: AxSelection::default(),
+        clipboard: MacClipboard::default(),
+        alert: Beep,
         keys: current_tap.clone(),
         shared: shared.clone(),
     };

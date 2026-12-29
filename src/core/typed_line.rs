@@ -20,6 +20,8 @@ pub struct TypedLine {
     /// The cursor may be inside a word whose start is not known: its keys are not kept,
     /// so that half a word is never converted.
     mid_word: bool,
+    /// See `LineSnapshot::cursor_unsure`.
+    cursor_unsure: bool,
 }
 
 impl TypedLine {
@@ -37,6 +39,8 @@ impl TypedLine {
                 }
                 KeyClass::Character if self.mid_word => self.state = EditState::Typed,
                 KeyClass::Character | KeyClass::Space => {
+                    // Typed after a click: it may have gone into the middle of the line.
+                    self.cursor_unsure |= self.state == EditState::Suspect && !self.keys.is_empty();
                     self.mid_word = false;
                     self.keys.push(stroke);
                     self.state = EditState::Typed;
@@ -49,6 +53,9 @@ impl TypedLine {
             // A terminal click usually leaves the cursor in place: the keys are kept to
             // locate a selection, but they are no longer part of the last word.
             InputEvent::MouseDown { .. } if app == AppKind::Terminal => {
+                // A second click: a plain click may have moved the cursor before a selection
+                // was made, or this is a double click.
+                self.cursor_unsure |= self.state == EditState::Suspect && !self.keys.is_empty();
                 self.boundary = self.keys.len();
                 self.state = EditState::Suspect;
             }
@@ -65,7 +72,15 @@ impl TypedLine {
             state: self.state,
             keys: self.keys.clone(),
             boundary: self.boundary,
+            cursor_unsure: self.cursor_unsure,
         }
+    }
+
+    /// Forgets the line after text was replaced as a whole: the next keys may continue the
+    /// last word of that text, so nothing is remembered until a Space or a reset.
+    pub fn lose(&mut self) {
+        self.clear();
+        self.mid_word = true;
     }
 
     /// Records our own replacement of the last `erase` entries.
@@ -96,15 +111,10 @@ impl TypedLine {
         self.mid_word = false;
     }
 
-    /// Forgets the line; the next keys may continue a word that is already on screen.
-    fn lose(&mut self) {
-        self.clear();
-        self.mid_word = true;
-    }
-
     fn clear(&mut self) {
         self.keys.clear();
         self.boundary = 0;
+        self.cursor_unsure = false;
         self.state = EditState::Unknown;
     }
 
@@ -403,5 +413,28 @@ mod tests {
         let mut line = typed(&[1]);
         line.replace_tail(0, &[stroke(2); CAPACITY + 1]);
         assert_eq!(line.snapshot().keys, vec![stroke(2); CAPACITY]);
+    }
+
+    #[test]
+    fn clicks_in_a_terminal_make_the_cursor_position_unsure() {
+        let app = AppKind::Terminal;
+        let mut line = TypedLine::default();
+        feed(&mut line, app, &[1, 2]);
+        line.on_event(&CLICK, app);
+        assert!(!line.snapshot().cursor_unsure, "one drag");
+        line.on_event(&CLICK, app);
+        assert!(line.snapshot().cursor_unsure, "double click or two clicks");
+
+        let mut line = TypedLine::default();
+        feed(&mut line, app, &[1]);
+        line.on_event(&CLICK, app);
+        feed(&mut line, app, &[2]);
+        assert!(line.snapshot().cursor_unsure, "typed after a click");
+        line.on_event(&InputEvent::Interrupted, app);
+        assert!(!line.snapshot().cursor_unsure);
+        // A click into an empty line says nothing about what is typed afterwards.
+        line.on_event(&CLICK, app);
+        feed(&mut line, app, &[1]);
+        assert!(!line.snapshot().cursor_unsure);
     }
 }

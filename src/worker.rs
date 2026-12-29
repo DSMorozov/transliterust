@@ -4,6 +4,10 @@
 //! [`Job`] to the worker and asks for the user's keys to be held. [`Worker`] runs on its own
 //! thread: it replaces the word, switches the layout and releases the keys, also on failure.
 //! Typed text is never logged.
+//!
+//! A trigger does one of three things: converts the last word (the last thing the user did was
+//! typing), converts the selection (after a click, cursor key or shortcut), or turns the
+//! replaced selection back (nothing happened since it was replaced).
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,12 +19,16 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwap;
 
 use crate::core::hotkey::DoubleTap;
-use crate::core::layout_map::LayoutPair;
+use crate::core::layout_map::{LayoutMap, LayoutPair};
 use crate::core::planner;
 use crate::core::settings::Settings;
 use crate::core::typed_line::TypedLine;
-use crate::core::types::{AppKind, InputEvent, KeyStroke, LayoutId, LineSnapshot, Plan, Probe};
-use crate::platform::{Injector, LayoutProvider, ScreenReader};
+use crate::core::types::{
+    AppKind, Chord, EditState, InputEvent, KeyStroke, LayoutId, LineSnapshot, OutChar, Pasted,
+    Plan, Probe,
+};
+use crate::platform::macos::app_kind::trusts_empty_selection;
+use crate::platform::{Alert, Clipboard, Injector, LayoutProvider, ScreenReader, SelectionReader};
 
 /// Longest wait for the system to report the new layout.
 const SWITCH_LIMIT: Duration = Duration::from_millis(300);
@@ -29,6 +37,9 @@ const SCREEN_LIMIT: Duration = Duration::from_millis(100);
 /// An operation older than this erases nothing: held keys are released after `HOLD_LIMIT`,
 /// and may then be on screen before the tap has counted them.
 const MAX_AGE: Duration = Duration::from_millis(400);
+/// How long the keys are held for a selection, counted anew before each long step. The tap
+/// caps the whole hold.
+const SELECTION_HOLD: Duration = Duration::from_secs(3);
 /// Time the focused application gets to follow the switch before held keys are re-posted.
 const SETTLE: Duration = Duration::from_millis(50);
 
@@ -45,6 +56,18 @@ pub struct Line {
     /// Counts the events that changed the line, so that the worker can tell whether the
     /// line is still the one it planned for.
     events: u64,
+    /// The last replaced selection and the value of `events` at that time: while nothing
+    /// happens, a trigger turns it back.
+    replaced: Option<(u64, Replaced)>,
+}
+
+/// Text that was put in place of other text, the unit a second trigger turns back.
+#[derive(Clone, Debug)]
+struct Replaced {
+    old: String,
+    new: String,
+    from: LayoutId,
+    to: LayoutId,
 }
 
 impl Line {
@@ -87,8 +110,18 @@ pub struct Job {
     line: LineSnapshot,
     events: u64,
     app: AppKind,
+    app_id: String,
     pair: LayoutPair,
+    current: LayoutId,
+    task: Task,
     started: Instant,
+}
+
+#[derive(Debug)]
+enum Task {
+    LastWord,
+    Selection,
+    TurnBack(Replaced),
 }
 
 /// Follows the input and decides on the tap thread whether a trigger starts an operation.
@@ -147,19 +180,30 @@ impl<L: LayoutProvider> Engine<L> {
             return false;
         }
         let current = self.layouts.current();
-        let Some(pair) = self.layouts.pair().filter(|p| p.get(current).is_some()) else {
+        let Some(pair) = self.layouts.pair() else {
             return false;
         };
         let snapshot = line.typed.snapshot();
-        if snapshot.last_word().is_empty() {
+        let replaced = line.replaced.as_ref().filter(|(at, _)| *at == line.events);
+        let task = if let Some((_, replaced)) = replaced {
+            Task::TurnBack(replaced.clone())
+        } else if snapshot.state != EditState::Typed {
+            // Something happened that may have selected text.
+            Task::Selection
+        } else if !snapshot.last_word().is_empty() && pair.get(current).is_some() {
+            Task::LastWord
+        } else {
             return false;
-        }
+        };
         self.shared.busy.store(true, Ordering::Release);
         let job = Job {
             line: snapshot,
             events: line.events,
             app: front.kind,
+            app_id: front.id.clone(),
             pair,
+            current,
+            task,
             started: Instant::now(),
         };
         let sent = self.jobs.send(job).is_ok();
@@ -203,6 +247,9 @@ impl<L: LayoutProvider + Send + 'static> crate::platform::macos::event_tap::TapH
 /// Lets the worker end a hold.
 pub trait ReleaseKeys {
     fn release(&self);
+    /// Keeps the keys held for `time` from now, within a fixed limit. False if they are no
+    /// longer held: nothing may be changed then.
+    fn extend(&self, time: Duration) -> bool;
 }
 
 /// Releases the held keys when the operation ends, however it ends.
@@ -223,15 +270,44 @@ impl<R: ReleaseKeys> Drop for Finish<'_, R> {
 }
 
 /// Carries out jobs one at a time.
-pub struct Worker<L, I, R, S> {
+pub struct Worker<L, I, R, S, C, A> {
     pub layouts: L,
     pub injector: I,
     pub screen: S,
+    pub clipboard: C,
+    pub alert: A,
     pub keys: R,
     pub shared: Arc<Shared>,
 }
 
-impl<L: LayoutProvider, I: Injector, R: ReleaseKeys, S: ScreenReader> Worker<L, I, R, S> {
+/// Erases before the paste shortcut, so that nothing is erased if the clipboard is unusable.
+struct EraseFirst<'a> {
+    injector: &'a dyn Injector,
+    erase: usize,
+}
+
+impl Injector for EraseFirst<'_> {
+    fn type_over(&self, erase: usize, out: &[OutChar]) {
+        self.injector.type_over(erase, out);
+    }
+
+    fn chord(&self, chord: Chord) {
+        if self.erase > 0 {
+            self.injector.type_over(self.erase, &[]);
+        }
+        self.injector.chord(chord);
+    }
+}
+
+impl<L, I, R, S, C, A> Worker<L, I, R, S, C, A>
+where
+    L: LayoutProvider,
+    I: Injector,
+    R: ReleaseKeys,
+    S: ScreenReader + SelectionReader,
+    C: Clipboard,
+    A: Alert,
+{
     /// Returns when all senders are gone.
     pub fn run(&self, jobs: &Receiver<Job>) {
         for job in jobs {
@@ -246,6 +322,14 @@ impl<L: LayoutProvider, I: Injector, R: ReleaseKeys, S: ScreenReader> Worker<L, 
             keys: &self.keys,
             shared: &self.shared,
         };
+        match &job.task {
+            Task::LastWord => self.last_word(&job),
+            Task::Selection => self.selection(&job),
+            Task::TurnBack(replaced) => self.turn_back(&job, replaced),
+        }
+    }
+
+    fn last_word(&self, job: &Job) {
         let mut plan = planner::plan(&job.line, job.app, Probe::NotAsked, &job.pair);
         if let Plan::TypeOver { erase, .. } = plan
             && planner::reads_screen(job.app)
@@ -255,7 +339,7 @@ impl<L: LayoutProvider, I: Injector, R: ReleaseKeys, S: ScreenReader> Worker<L, 
         }
         // A click, a switch of application or missed keys since the trigger, or a worker
         // that was delayed.
-        if self.shared.line().events != job.events || job.started.elapsed() > MAX_AGE {
+        if !self.unchanged(job) || job.started.elapsed() > MAX_AGE {
             return;
         }
         let Plan::TypeOver { erase, out, to } = plan else {
@@ -266,7 +350,172 @@ impl<L: LayoutProvider, I: Injector, R: ReleaseKeys, S: ScreenReader> Worker<L, 
             "replaced {erase} characters in {:.1} ms",
             job.started.elapsed().as_secs_f64() * 1000.0
         );
-        self.record(&job, to);
+        self.record(job, to);
+        self.switch(to);
+    }
+
+    fn selection(&self, job: &Job) {
+        // A delayed worker does not even send Cmd+C.
+        if job.started.elapsed() > MAX_AGE || !self.may_go_on(job) {
+            return;
+        }
+        let mut note = None;
+        let probe = match self.screen.read(SCREEN_LIMIT) {
+            Probe::Text(text) => Probe::Text(text),
+            Probe::Empty if trusts_empty_selection(&job.app_id) => Probe::Empty,
+            answer => {
+                if !self.may_go_on(job) {
+                    return;
+                }
+                let copied = self.clipboard.copy_selection(&self.injector);
+                note = copied.from_empty_selection;
+                planner::selected_text(copied, job.app, answer == Probe::Empty)
+            }
+        };
+        let selected = match probe {
+            Probe::Text(text) => text,
+            // Too long, not text, or the clipboard may not be used.
+            Probe::Unavailable => return self.refuse(),
+            Probe::Empty | Probe::NotAsked => return,
+        };
+        let Some(converted) = job.pair.convert_text(&selected, job.current) else {
+            return;
+        };
+        let Some(to) = job.pair.get(converted.to) else {
+            return;
+        };
+        if job.app == AppKind::Terminal {
+            let tail = planner::terminal_replaces(&job.app_id)
+                .then(|| planner::terminal_tail(&job.line, &selected, &converted.text, &job.pair))
+                .flatten();
+            let Some((old, new)) = tail else {
+                return self.refuse();
+            };
+            let Some(erase) = planner::backspaces(&old) else {
+                return self.refuse();
+            };
+            if !self.may_go_on(job) {
+                return;
+            }
+            self.injector
+                .type_over(erase, &planner::typed_chars(&new, to));
+            let replaced = Replaced {
+                old,
+                new,
+                from: converted.from,
+                to: converted.to,
+            };
+            return self.finish(job, replaced);
+        }
+        if job.app == AppKind::LineCopyEditor
+            && let label = self.screen.focus_label(SCREEN_LIMIT)
+            && planner::is_editor_terminal(job.app, note, label.as_deref())
+        {
+            return self.refuse();
+        }
+        let replaced = Replaced {
+            old: selected,
+            new: converted.text,
+            from: converted.from,
+            to: converted.to,
+        };
+        if self.put(job, 0, &replaced.new, to) {
+            self.finish(job, replaced);
+        }
+    }
+
+    fn turn_back(&self, job: &Job, last: &Replaced) {
+        if job.started.elapsed() > MAX_AGE || !self.may_go_on(job) {
+            return;
+        }
+        let Some(to) = job.pair.get(last.from) else {
+            return;
+        };
+        let at = if planner::reads_screen(job.app) {
+            let units = last.new.encode_utf16().count();
+            self.screen.at_cursor(units, SCREEN_LIMIT)
+        } else {
+            Default::default()
+        };
+        let Some(erase) = planner::turn_back(&last.new, job.app, &at) else {
+            return;
+        };
+        if self.put(job, erase, &last.old, to) {
+            let replaced = Replaced {
+                old: last.new.clone(),
+                new: last.old.clone(),
+                from: last.to,
+                to: last.from,
+            };
+            self.finish(job, replaced);
+        }
+    }
+
+    /// Erases `erase` characters and puts `text` in place of them or of the selection, typed
+    /// or pasted. True if it was done.
+    fn put(&self, job: &Job, erase: usize, text: &str, to: &LayoutMap) -> bool {
+        if !self.may_go_on(job) {
+            return false;
+        }
+        match planner::insert(text.to_owned(), job.app, to) {
+            Plan::TypeOver { out, .. } => self.injector.type_over(erase, &out),
+            Plan::Paste { text, .. } => {
+                let injector = EraseFirst {
+                    injector: &self.injector,
+                    erase,
+                };
+                match self.clipboard.paste(&text, &injector) {
+                    Pasted::Done => {}
+                    Pasted::NoClipboard if planner::can_be_typed(&text) => {
+                        self.injector
+                            .type_over(erase, &planner::typed_chars(&text, to));
+                    }
+                    Pasted::NoClipboard => {
+                        self.refuse();
+                        return false;
+                    }
+                    Pasted::NotFetched => {
+                        log::warn!("the application did not take the pasted text");
+                        self.shared.forget();
+                        return false;
+                    }
+                }
+            }
+            Plan::Nothing | Plan::Refuse => return false,
+        }
+        true
+    }
+
+    /// Nothing happened since the trigger.
+    fn unchanged(&self, job: &Job) -> bool {
+        self.shared.line().events == job.events
+    }
+
+    /// Asked before every step of a long operation: the user's keys are still held, so that
+    /// none of them can get ahead, and nothing else happened.
+    fn may_go_on(&self, job: &Job) -> bool {
+        self.keys.extend(SELECTION_HOLD) && self.unchanged(job)
+    }
+
+    fn refuse(&self) {
+        log::info!("the selection cannot be replaced");
+        self.alert.beep();
+    }
+
+    /// Remembers the replaced selection as the unit to turn back, then switches the layout.
+    fn finish(&self, job: &Job, replaced: Replaced) {
+        log::info!(
+            "replaced a selection in {:.1} ms",
+            job.started.elapsed().as_secs_f64() * 1000.0
+        );
+        let to = replaced.to;
+        {
+            let mut line = self.shared.line();
+            let unchanged = line.events == job.events;
+            line.typed.lose();
+            // A click during the operation: the cursor may be anywhere.
+            line.replaced = unchanged.then_some((job.events, replaced));
+        }
         self.switch(to);
     }
 
@@ -305,7 +554,7 @@ mod tests {
 
     use super::*;
     use crate::core::layout_map::LayoutMap;
-    use crate::core::types::{AtCursor, Chord, KeyClass, Mods, OutChar};
+    use crate::core::types::{AtCursor, Copied, KeyClass, Mods};
 
     const EN: LayoutId = LayoutId(1);
     const RU: LayoutId = LayoutId(2);
@@ -321,7 +570,12 @@ mod tests {
     fn pair() -> LayoutPair {
         let mut first = LayoutMap::new(EN, "en", "English");
         let mut second = LayoutMap::new(RU, "ru", "Russian");
-        for (code, latin, cyrillic) in [(5, 'g', 'п'), (4, 'h', 'р'), (SPACE, ' ', ' ')] {
+        for (code, latin, cyrillic) in [
+            (5, 'g', 'п'),
+            (4, 'h', 'р'),
+            (11, 'b', 'и'),
+            (SPACE, ' ', ' '),
+        ] {
             first.insert(code, Mods::default(), latin);
             second.insert(code, Mods::default(), cyrillic);
         }
@@ -365,31 +619,84 @@ mod tests {
             note(&self.log, format!("type {erase} {text}"));
         }
 
-        fn chord(&self, _chord: Chord) {
-            unreachable!("the last word needs no shortcut");
+        fn chord(&self, chord: Chord) {
+            note(&self.log, format!("{chord:?}"));
         }
     }
 
-    struct Keys(Log);
+    struct Keys {
+        log: Log,
+        /// The hold timer has already released them.
+        gone: AtomicBool,
+    }
 
     impl ReleaseKeys for Keys {
         fn release(&self) {
-            note(&self.0, "release");
+            note(&self.log, "release");
+        }
+
+        fn extend(&self, time: Duration) -> bool {
+            assert_eq!(time, SELECTION_HOLD);
+            !self.gone.load(Ordering::Acquire)
         }
     }
 
-    #[derive(Default)]
-    struct Screen(Mutex<AtCursor>);
+    struct Screen {
+        at: Mutex<AtCursor>,
+        selected: Mutex<Probe>,
+        label: Mutex<Option<String>>,
+    }
 
     impl ScreenReader for Screen {
         fn at_cursor(&self, _units: usize, _limit: Duration) -> AtCursor {
-            self.0.lock().unwrap().clone()
+            self.at.lock().unwrap().clone()
+        }
+    }
+
+    impl SelectionReader for Screen {
+        fn read(&self, _limit: Duration) -> Probe {
+            self.selected.lock().unwrap().clone()
+        }
+
+        fn focus_label(&self, _limit: Duration) -> Option<String> {
+            self.label.lock().unwrap().clone()
+        }
+    }
+
+    /// The clipboard path: sends the shortcuts through the injector, as the real one does.
+    struct Board {
+        log: Log,
+        copy: Mutex<Copied>,
+        pasted: Mutex<Pasted>,
+    }
+
+    impl Clipboard for Board {
+        fn copy_selection(&self, injector: &dyn Injector) -> Copied {
+            injector.chord(Chord::Copy);
+            self.copy.lock().unwrap().clone()
+        }
+
+        fn paste(&self, text: &str, injector: &dyn Injector) -> Pasted {
+            let answer = *self.pasted.lock().unwrap();
+            if answer != Pasted::NoClipboard {
+                injector.chord(Chord::Paste);
+                note(&self.log, format!("pasted {text:?}"));
+            }
+            answer
+        }
+    }
+
+    struct Beeps(Log);
+
+    impl Alert for Beeps {
+        fn beep(&self) {
+            note(&self.0, "beep");
         }
     }
 
     struct Rig {
         engine: Engine<Layouts>,
-        worker: Worker<Layouts, Typist, Keys, Screen>,
+        worker: Worker<Layouts, Typist, Keys, Screen, Board, Beeps>,
         jobs: Receiver<Job>,
         log: Log,
         time: u64,
@@ -417,8 +724,24 @@ mod tests {
                         log: log.clone(),
                         fail: false,
                     },
-                    screen: Screen::default(),
-                    keys: Keys(log.clone()),
+                    screen: Screen {
+                        at: Mutex::default(),
+                        selected: Mutex::new(Probe::Empty),
+                        label: Mutex::default(),
+                    },
+                    clipboard: Board {
+                        log: log.clone(),
+                        copy: Mutex::new(Copied {
+                            probe: Probe::Empty,
+                            from_empty_selection: None,
+                        }),
+                        pasted: Mutex::new(Pasted::Done),
+                    },
+                    alert: Beeps(log.clone()),
+                    keys: Keys {
+                        log: log.clone(),
+                        gone: AtomicBool::new(false),
+                    },
                     shared,
                 },
                 jobs,
@@ -457,7 +780,7 @@ mod tests {
         }
 
         fn shows(&self, before: &str, selected: bool) {
-            *self.worker.screen.0.lock().unwrap() = AtCursor {
+            *self.worker.screen.at.lock().unwrap() = AtCursor {
                 selected,
                 before: Some(before.into()),
             };
@@ -523,7 +846,8 @@ mod tests {
         assert!(rig.trigger());
         assert_eq!(rig.work(), ["release"]);
         // The line is forgotten and the next trigger is not blocked as busy.
-        assert!(!rig.trigger());
+        assert!(rig.trigger(), "only the selection is asked for");
+        assert_eq!(rig.work(), ["Copy", "release"]);
         rig.typed(&[5]);
         assert!(rig.trigger());
     }
@@ -581,8 +905,9 @@ mod tests {
         // A key typed there also drops what was remembered.
         rig.typed(&[5]);
         rig.engine.layouts.current.store(EN.0, Ordering::Release);
-        assert!(!rig.trigger());
-        assert_eq!(rig.work(), Vec::<String>::new());
+        // Only the selection is asked for; there is none.
+        assert!(rig.trigger());
+        assert_eq!(rig.work(), ["Copy", "release"]);
     }
 
     #[test]
@@ -639,5 +964,242 @@ mod tests {
         rig.engine.handle(&InputEvent::MouseDown { t_ns: 0 }, false);
         rig.work();
         assert!(rig.shared().line().typed.snapshot().keys.is_empty());
+    }
+
+    fn front(rig: &Rig, id: &str) {
+        rig.shared().front.store(Arc::new(Front {
+            id: id.into(),
+            kind: crate::platform::macos::app_kind::classify(id),
+        }));
+    }
+
+    fn click(rig: &mut Rig) {
+        rig.engine.handle(&InputEvent::MouseDown { t_ns: 0 }, false);
+    }
+
+    fn accessibility(rig: &Rig, probe: Probe) {
+        *rig.worker.screen.selected.lock().unwrap() = probe;
+    }
+
+    fn selected(rig: &Rig, text: &str) {
+        accessibility(rig, Probe::Text(text.into()));
+    }
+
+    fn copies(rig: &Rig, probe: Probe, note: Option<bool>) {
+        *rig.worker.clipboard.copy.lock().unwrap() = Copied {
+            probe,
+            from_empty_selection: note,
+        };
+    }
+
+    fn pasted(rig: &Rig, answer: Pasted) {
+        *rig.worker.clipboard.pasted.lock().unwrap() = answer;
+    }
+
+    fn run_selection(rig: &mut Rig) -> Vec<String> {
+        assert!(rig.trigger());
+        rig.work()
+    }
+
+    const TEXTEDIT: &str = "com.apple.TextEdit";
+    const VSCODE: &str = "com.microsoft.VSCode";
+    const GHOSTTY: &str = "com.mitchellh.ghostty";
+
+    #[test]
+    fn a_selection_is_converted_and_the_next_triggers_turn_it_back_and_forth() {
+        let mut rig = Rig::new();
+        front(&rig, TEXTEDIT);
+        click(&mut rig);
+        selected(&rig, "gh hg");
+        assert_eq!(
+            run_selection(&mut rig),
+            ["type 0 пр рп", "select 2", "release"]
+        );
+        rig.shows("x пр рп", false);
+        assert_eq!(
+            run_selection(&mut rig),
+            ["type 5 gh hg", "select 1", "release"]
+        );
+        rig.shows("x gh hg", false);
+        assert_eq!(
+            run_selection(&mut rig),
+            ["type 5 пр рп", "select 2", "release"]
+        );
+    }
+
+    #[test]
+    fn after_a_click_the_replaced_text_is_no_longer_the_unit() {
+        let mut rig = Rig::new();
+        front(&rig, TEXTEDIT);
+        click(&mut rig);
+        selected(&rig, "gh");
+        run_selection(&mut rig);
+        click(&mut rig);
+        accessibility(&rig, Probe::Empty);
+        // A trusted empty answer: no Cmd+C.
+        assert_eq!(run_selection(&mut rig), ["release"]);
+    }
+
+    #[test]
+    fn several_lines_are_pasted_and_erased_only_together_with_a_paste() {
+        let mut rig = Rig::new();
+        front(&rig, TEXTEDIT);
+        click(&mut rig);
+        selected(&rig, "gh\ngh");
+        assert_eq!(
+            run_selection(&mut rig),
+            ["Paste", "pasted \"пр\\nпр\"", "select 2", "release"]
+        );
+        rig.shows("пр\nпр", false);
+        assert_eq!(
+            run_selection(&mut rig),
+            [
+                "type 5 ",
+                "Paste",
+                "pasted \"gh\\ngh\"",
+                "select 1",
+                "release"
+            ]
+        );
+        // The clipboard is unusable: nothing is erased.
+        pasted(&rig, Pasted::NoClipboard);
+        rig.shows("gh\ngh", false);
+        assert_eq!(run_selection(&mut rig), ["beep", "release"]);
+    }
+
+    #[test]
+    fn a_failed_paste_changes_nothing_else_and_one_line_is_typed_without_a_clipboard() {
+        let mut rig = Rig::new();
+        front(&rig, "com.google.Chrome");
+        click(&mut rig);
+        selected(&rig, "gh");
+        pasted(&rig, Pasted::NotFetched);
+        assert_eq!(
+            run_selection(&mut rig),
+            ["Paste", "pasted \"пр\"", "release"]
+        );
+        pasted(&rig, Pasted::NoClipboard);
+        click(&mut rig);
+        assert_eq!(
+            run_selection(&mut rig),
+            ["type 0 пр", "select 2", "release"]
+        );
+    }
+
+    #[test]
+    fn the_clipboard_is_asked_where_accessibility_cannot_be_trusted() {
+        let mut rig = Rig::new();
+        front(&rig, "com.google.Chrome");
+        click(&mut rig);
+        copies(&rig, Probe::Text("gh\n".into()), None);
+        assert_eq!(
+            run_selection(&mut rig),
+            ["Copy", "Paste", "pasted \"пр\\n\"", "select 2", "release"]
+        );
+        // Nothing selected anywhere: nothing but the question.
+        click(&mut rig);
+        copies(&rig, Probe::Empty, None);
+        assert_eq!(run_selection(&mut rig), ["Copy", "release"]);
+    }
+
+    #[test]
+    fn vs_code_whole_line_copy_is_not_a_selection() {
+        let mut rig = Rig::new();
+        front(&rig, VSCODE);
+        click(&mut rig);
+        copies(&rig, Probe::Text("gh gh\n".into()), None);
+        assert_eq!(run_selection(&mut rig), ["Copy", "release"]);
+        click(&mut rig);
+        copies(&rig, Probe::Text("gh".into()), Some(false));
+        assert_eq!(
+            run_selection(&mut rig),
+            ["Copy", "type 0 пр", "select 2", "release"]
+        );
+    }
+
+    #[test]
+    fn a_selection_in_the_vs_code_terminal_gives_the_sound() {
+        let mut rig = Rig::new();
+        front(&rig, VSCODE);
+        click(&mut rig);
+        copies(&rig, Probe::Text("gh".into()), None);
+        *rig.worker.screen.label.lock().unwrap() = Some("Terminal 1, zsh".into());
+        assert_eq!(run_selection(&mut rig), ["Copy", "beep", "release"]);
+    }
+
+    #[test]
+    fn an_unreadable_or_oversized_selection_gives_the_sound() {
+        let mut rig = Rig::new();
+        front(&rig, TEXTEDIT);
+        click(&mut rig);
+        accessibility(&rig, Probe::Unavailable);
+        copies(&rig, Probe::Unavailable, None);
+        assert_eq!(run_selection(&mut rig), ["Copy", "beep", "release"]);
+    }
+
+    #[test]
+    fn a_ghostty_selection_in_the_typed_line_is_replaced_and_turned_back() {
+        let mut rig = Rig::new();
+        front(&rig, GHOSTTY);
+        rig.typed(&[5, 4, SPACE, 11]);
+        click(&mut rig);
+        selected(&rig, "gh");
+        assert_eq!(
+            run_selection(&mut rig),
+            ["type 4 пр b", "select 2", "release"]
+        );
+        assert_eq!(
+            run_selection(&mut rig),
+            ["type 4 gh b", "select 1", "release"]
+        );
+    }
+
+    #[test]
+    fn a_terminal_selection_that_cannot_be_replaced_gives_the_sound() {
+        // Not in the typed line.
+        let mut rig = Rig::new();
+        front(&rig, GHOSTTY);
+        rig.typed(&[5]);
+        click(&mut rig);
+        selected(&rig, "hh");
+        assert_eq!(run_selection(&mut rig), ["beep", "release"]);
+        // Two clicks: the cursor may have moved.
+        click(&mut rig);
+        selected(&rig, "g");
+        assert_eq!(run_selection(&mut rig), ["beep", "release"]);
+        // Terminal.app is not measured: always the sound, also through the clipboard.
+        front(&rig, "com.apple.Terminal");
+        rig.shared().forget();
+        rig.typed(&[5]);
+        click(&mut rig);
+        accessibility(&rig, Probe::Empty);
+        copies(&rig, Probe::Text("g".into()), None);
+        assert_eq!(run_selection(&mut rig), ["Copy", "beep", "release"]);
+    }
+
+    #[test]
+    fn nothing_is_changed_once_the_keys_are_released_or_after_a_click() {
+        let mut rig = Rig::new();
+        front(&rig, TEXTEDIT);
+        click(&mut rig);
+        selected(&rig, "gh");
+        rig.worker.keys.gone.store(true, Ordering::Release);
+        assert_eq!(run_selection(&mut rig), ["release"]);
+
+        rig.worker.keys.gone.store(false, Ordering::Release);
+        assert!(rig.trigger());
+        click(&mut rig);
+        assert_eq!(rig.work(), ["release"]);
+    }
+
+    #[test]
+    fn turning_back_stops_when_the_screen_differs() {
+        let mut rig = Rig::new();
+        front(&rig, TEXTEDIT);
+        click(&mut rig);
+        selected(&rig, "gh");
+        run_selection(&mut rig);
+        rig.shows("something else", false);
+        assert_eq!(run_selection(&mut rig), ["release"]);
     }
 }

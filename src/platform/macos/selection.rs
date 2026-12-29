@@ -31,6 +31,12 @@ impl SelectionReader for AxSelection {
             None => Probe::Unavailable,
         }
     }
+
+    fn focus_label(&self, limit: Duration) -> Option<String> {
+        let focused = focused_element(limit)?;
+        let value = attribute(&focused, "AXDescription").ok()?;
+        Some(value.downcast::<CFString>().ok()?.to_string())
+    }
 }
 
 impl ScreenReader for AxSelection {

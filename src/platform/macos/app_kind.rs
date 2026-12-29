@@ -63,13 +63,21 @@ pub fn classify(bundle_id: &str) -> AppKind {
     }
 }
 
+/// Applications whose empty Accessibility answer means "nothing selected": native editors, and
+/// Ghostty (measured). Everywhere else a selection may exist that Accessibility does not report
+/// (measured in VS Code; canvas editors in browsers, unlisted web-based applications).
+const TRUSTED_EMPTY: &[&str] = &[
+    "com.apple.TextEdit",
+    "com.apple.Notes",
+    "com.apple.Stickies",
+    "com.apple.dt.Xcode",
+    "com.mitchellh.ghostty",
+];
+
 /// Whether an empty Accessibility answer from this application means "nothing selected".
 /// If not, the caller has to ask through the clipboard as well.
 pub fn trusts_empty_selection(bundle_id: &str) -> bool {
-    !matches!(
-        classify(bundle_id),
-        AppKind::LineCopyEditor | AppKind::WebBased
-    )
+    TRUSTED_EMPTY.contains(&bundle_id)
 }
 
 #[cfg(test)]
@@ -97,6 +105,9 @@ mod tests {
     fn empty_answer_is_inconclusive_in_web_based_applications() {
         assert!(!trusts_empty_selection("com.microsoft.VSCode"));
         assert!(!trusts_empty_selection("com.microsoft.teams2"));
+        assert!(!trusts_empty_selection("com.google.Chrome"));
+        assert!(!trusts_empty_selection("com.apple.Terminal"));
+        assert!(!trusts_empty_selection("org.example.unknown"));
         assert!(trusts_empty_selection("com.apple.TextEdit"));
         assert!(trusts_empty_selection("com.mitchellh.ghostty"));
     }

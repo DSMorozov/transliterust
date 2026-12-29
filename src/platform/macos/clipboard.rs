@@ -21,12 +21,18 @@ use objc2_app_kit::{
 use objc2_core_foundation::{CFRunLoop, CFRunLoopRunResult, kCFRunLoopDefaultMode};
 use objc2_foundation::{NSArray, NSData, NSObject, NSString};
 
-use crate::core::types::{Chord, Probe};
+use crate::core::types::{Chord, Copied, Pasted, Probe};
 use crate::platform::macos::selection::MAX_SELECTION_UNITS;
 use crate::platform::{Clipboard, Injector};
 
 /// Marks content that clipboard managers must not record.
 const TRANSIENT_TYPE: &str = "org.nspasteboard.TransientType";
+
+/// Where Chromium keeps the data types of web pages; editors of the VS Code family put their
+/// note about the selection there.
+const WEB_DATA_TYPE: &str = "org.chromium.web-custom-data";
+/// A copied file is not a selected text, although its name comes with it.
+const FILE_TYPE: &str = "public.file-url";
 
 /// Pause between two looks at the clipboard.
 const STEP: Duration = Duration::from_millis(2);
@@ -38,7 +44,9 @@ type Snapshot = Vec<Vec<(Retained<NSString>, Retained<NSData>)>>;
 pub struct MacClipboard {
     /// `None` is the general clipboard; tests use a private one.
     name: Option<String>,
-    /// Longest wait for the application to copy. Real copies took 4-20 ms.
+    /// Longest wait for the application to copy. Real copies took 4-20 ms; the margin is for
+    /// long selections and busy applications, because a copy that comes later stays on the
+    /// clipboard and its text is not converted.
     copy_wait: Duration,
     /// Longest wait for the application to fetch the pasted text.
     fetch_wait: Duration,
@@ -50,7 +58,7 @@ impl Default for MacClipboard {
     fn default() -> Self {
         Self {
             name: None,
-            copy_wait: Duration::from_millis(150),
+            copy_wait: Duration::from_millis(500),
             fetch_wait: Duration::from_secs(1),
             settle: Duration::from_millis(100),
         }
@@ -67,15 +75,23 @@ impl MacClipboard {
 }
 
 impl Clipboard for MacClipboard {
-    /// `Empty` if the application copied nothing. `Unavailable` if the clipboard may not be
-    /// used, or the selection is not text or is too long.
-    fn copy_selection(&self, injector: &dyn Injector) -> Probe {
+    fn copy_selection(&self, injector: &dyn Injector) -> Copied {
+        let answer = |probe| Copied {
+            probe,
+            from_empty_selection: None,
+        };
         autoreleasepool(|_| {
             let pasteboard = self.pasteboard();
             let Some(saved) = save(&pasteboard) else {
-                return Probe::Unavailable;
+                return answer(Probe::Unavailable);
             };
             let before = pasteboard.changeCount();
+            // Puts the clipboard back however this ends.
+            let _restore = Restore {
+                pasteboard: &pasteboard,
+                saved: &saved,
+                when: When::ChangedFrom(before),
+            };
             injector.chord(Chord::Copy);
 
             let deadline = Instant::now() + self.copy_wait;
@@ -93,24 +109,35 @@ impl Clipboard for MacClipboard {
             }
 
             if pasteboard.changeCount() == before {
-                return Probe::Empty;
+                return answer(Probe::Empty);
             }
-            restore(&pasteboard, &saved);
-            match text {
+            let is_file = pasteboard
+                .types()
+                .is_some_and(|types| types.containsObject(&NSString::from_str(FILE_TYPE)));
+            if is_file {
+                return answer(Probe::Empty);
+            }
+            let from_empty_selection = pasteboard
+                .dataForType(&NSString::from_str(WEB_DATA_TYPE))
+                .and_then(|data| empty_selection_note(&data.to_vec()));
+            let probe = match text {
                 Some(text) if text.length() == 0 => Probe::Empty,
                 Some(text) if text.length() <= MAX_SELECTION_UNITS => Probe::Text(text.to_string()),
                 _ => Probe::Unavailable,
+            };
+            Copied {
+                probe,
+                from_empty_selection,
             }
         })
     }
 
-    /// True if the application fetched the text. The previous clipboard is put back unless
-    /// somebody else has changed it in the meantime.
-    fn paste(&self, text: &str, injector: &dyn Injector) -> bool {
+    /// The previous clipboard is put back unless somebody else has changed it in the meantime.
+    fn paste(&self, text: &str, injector: &dyn Injector) -> Pasted {
         autoreleasepool(|_| {
             let pasteboard = self.pasteboard();
             let Some(saved) = save(&pasteboard) else {
-                return false;
+                return Pasted::NoClipboard;
             };
             // Kept alive until the clipboard is restored: the text is handed over on demand.
             let provider = Provider::new(text);
@@ -125,31 +152,69 @@ impl Clipboard for MacClipboard {
                 .prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);
             if !promised || !write(&pasteboard, vec![item]) {
                 restore(&pasteboard, &saved);
-                return false;
+                return Pasted::NoClipboard;
             }
-            let ours = pasteboard.changeCount();
+            let _restore = Restore {
+                pasteboard: &pasteboard,
+                saved: &saved,
+                when: When::StillAt(pasteboard.changeCount()),
+            };
 
             // A fetch before the shortcut is not the application's paste.
             provider.ivars().fetched.store(false, Ordering::SeqCst);
             injector.chord(Chord::Paste);
             let deadline = Instant::now() + self.fetch_wait;
-            let fetched = loop {
+            loop {
                 if provider.ivars().fetched.load(Ordering::SeqCst) {
-                    break true;
+                    wait(self.settle);
+                    return Pasted::Done;
                 }
                 if Instant::now() >= deadline {
-                    break false;
+                    return Pasted::NotFetched;
                 }
                 wait(STEP);
-            };
-            if fetched {
-                wait(self.settle);
             }
-            if pasteboard.changeCount() == ours {
-                restore(&pasteboard, &saved);
-            }
-            fetched
         })
+    }
+}
+
+/// When the saved clipboard is to be put back, by the change count.
+enum When {
+    ChangedFrom(isize),
+    StillAt(isize),
+}
+
+struct Restore<'a> {
+    pasteboard: &'a NSPasteboard,
+    saved: &'a Snapshot,
+    when: When,
+}
+
+impl Drop for Restore<'_> {
+    fn drop(&mut self) {
+        let count = self.pasteboard.changeCount();
+        let wanted = match self.when {
+            When::ChangedFrom(before) => count != before,
+            When::StillAt(ours) => count == ours,
+        };
+        if wanted {
+            restore(self.pasteboard, self.saved);
+        }
+    }
+}
+
+/// Reads `isFromEmptySelection` from the note of a VS Code editor, stored as UTF-16.
+fn empty_selection_note(data: &[u8]) -> Option<bool> {
+    let has = |needle: &str| {
+        let needle: Vec<u8> = needle.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        data.windows(needle.len()).any(|window| window == needle)
+    };
+    if has("\"isFromEmptySelection\":false") {
+        Some(false)
+    } else if has("\"isFromEmptySelection\":true") {
+        Some(true)
+    } else {
+        None
     }
 }
 
@@ -375,7 +440,7 @@ mod tests {
         let before = fixture.fill();
         let board = fixture.board();
         let app = App::new(|_| put_text(&board, "ghbdtn"));
-        let probe = fixture.clipboard.copy_selection(&app);
+        let probe = fixture.clipboard.copy_selection(&app).probe;
         assert_eq!(probe, Probe::Text("ghbdtn".into()));
         assert_eq!(*app.seen.borrow(), [Chord::Copy]);
         assert_eq!(fixture.contents(), before);
@@ -386,7 +451,7 @@ mod tests {
         let fixture = Fixture::new();
         let before = fixture.fill();
         let count = fixture.board().changeCount();
-        let probe = fixture.clipboard.copy_selection(&App::new(|_| {}));
+        let probe = fixture.clipboard.copy_selection(&App::new(|_| {})).probe;
         assert_eq!(probe, Probe::Empty);
         assert_eq!(fixture.board().changeCount(), count);
         assert_eq!(fixture.contents(), before);
@@ -403,7 +468,8 @@ mod tests {
         )]];
         let probe = fixture
             .clipboard
-            .copy_selection(&App::new(|_| put(&board, &image)));
+            .copy_selection(&App::new(|_| put(&board, &image)))
+            .probe;
         assert_eq!(probe, Probe::Unavailable);
         assert_eq!(fixture.contents(), before);
     }
@@ -420,7 +486,7 @@ mod tests {
                 .is_some_and(|types| types.containsObject(&NSString::from_str(TRANSIENT_TYPE)));
             *got.borrow_mut() = (text_of(&board), transient);
         });
-        assert!(fixture.clipboard.paste("привет\nмир", &app));
+        assert_eq!(fixture.clipboard.paste("привет\nмир", &app), Pasted::Done);
         assert_eq!(*got.borrow(), (Some("привет\nмир".to_string()), true));
         assert_eq!(*app.seen.borrow(), [Chord::Paste]);
         assert_eq!(fixture.contents(), before);
@@ -430,7 +496,10 @@ mod tests {
     fn paste_that_nobody_fetches_fails_and_restores() {
         let fixture = Fixture::new();
         let before = fixture.fill();
-        assert!(!fixture.clipboard.paste("x", &App::new(|_| {})));
+        assert_eq!(
+            fixture.clipboard.paste("x", &App::new(|_| {})),
+            Pasted::NotFetched
+        );
         assert_eq!(fixture.contents(), before);
     }
 
@@ -443,7 +512,7 @@ mod tests {
             assert_eq!(text_of(&board).as_deref(), Some("x"));
             put_text(&board, "newer");
         });
-        assert!(fixture.clipboard.paste("x", &app));
+        assert_eq!(fixture.clipboard.paste("x", &app), Pasted::Done);
         assert_eq!(text_of(&board).as_deref(), Some("newer"));
     }
 
@@ -454,9 +523,66 @@ mod tests {
         board.clearContents();
         let app = App::new(|_| put_text(&board, "abc"));
         assert_eq!(
-            fixture.clipboard.copy_selection(&app),
+            fixture.clipboard.copy_selection(&app).probe,
             Probe::Text("abc".into())
         );
         assert!(fixture.contents().is_empty());
+    }
+
+    #[test]
+    fn a_copied_file_is_not_a_selection() {
+        let fixture = Fixture::new();
+        let before = fixture.fill();
+        let board = fixture.board();
+        let file = vec![vec![
+            (
+                NSString::from_str("public.utf8-plain-text"),
+                NSData::with_bytes(b"a.txt"),
+            ),
+            (
+                NSString::from_str(FILE_TYPE),
+                NSData::with_bytes(b"file:///tmp/a.txt"),
+            ),
+        ]];
+        let app = App::new(|_| put(&board, &file));
+        assert_eq!(fixture.clipboard.copy_selection(&app).probe, Probe::Empty);
+        assert_eq!(fixture.contents(), before);
+    }
+
+    #[test]
+    fn the_note_of_a_vs_code_editor_is_read_and_the_clipboard_restored() {
+        let fixture = Fixture::new();
+        let before = fixture.fill();
+        let board = fixture.board();
+        for (note, expected) in [("false", Some(false)), ("true", Some(true))] {
+            let data: Vec<u8> = format!("{{\"isFromEmptySelection\":{note}}}")
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            let copy = vec![vec![
+                (
+                    NSString::from_str("public.utf8-plain-text"),
+                    NSData::with_bytes(b"abc\n"),
+                ),
+                (NSString::from_str(WEB_DATA_TYPE), NSData::with_bytes(&data)),
+            ]];
+            let copied = fixture
+                .clipboard
+                .copy_selection(&App::new(|_| put(&board, &copy)));
+            assert_eq!(copied.from_empty_selection, expected);
+            assert_eq!(fixture.contents(), before);
+        }
+    }
+
+    #[test]
+    fn the_clipboard_is_restored_when_the_shortcut_fails() {
+        let fixture = Fixture::new();
+        let before = fixture.fill();
+        let app = App::new(|_| panic!("expected by the test"));
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            fixture.clipboard.paste("x", &app)
+        }));
+        assert!(failed.is_err());
+        assert_eq!(fixture.contents(), before);
     }
 }
