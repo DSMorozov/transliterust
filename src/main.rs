@@ -3,7 +3,7 @@
 //! Threads: the main thread runs AppKit, the layouts, the icon and the panel; the event taps
 //! have their own thread; one worker thread carries out the operations.
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
@@ -30,6 +30,7 @@ use transliterust::platform::macos::focus::{FocusWatcher, frontmost_bundle_id};
 use transliterust::platform::macos::inject::MacInjector;
 use transliterust::platform::macos::layouts::MacLayouts;
 use transliterust::platform::macos::permissions::{self, PermissionWatcher};
+use transliterust::platform::macos::selection::AxSelection;
 use transliterust::platform::macos::settings_store::DefaultsStore;
 use transliterust::platform::macos::status_item::MenuBar;
 use transliterust::platform::macos::{app_kind, autostart, ffi};
@@ -38,6 +39,12 @@ use transliterust::worker::{Engine, Front, Job, ReleaseKeys, Shared, Worker};
 
 /// How often the taps and the current layout are checked, in case a notification was lost.
 const CHECK_SECONDS: f64 = 1.0;
+
+/// What to do with the taps: remove the current ones, create new ones.
+fn tap_action(wanted: bool, has_tap: bool, running: bool) -> (bool, bool) {
+    let remove = has_tap && (!wanted || !running);
+    (remove, wanted && (!has_tap || remove))
+}
 
 /// The running tap, as the worker sees it.
 #[derive(Clone, Default)]
@@ -72,6 +79,8 @@ struct App {
     current_tap: CurrentTap,
     tap: RefCell<Option<EventTap>>,
     menu: OnceCell<MenuBar>,
+    /// The last attempt to create the taps failed: said once, not every second.
+    tap_failed: Cell<bool>,
 }
 
 impl App {
@@ -81,13 +90,16 @@ impl App {
         let wanted = self.shared.settings.load().enabled && permissions::trusted();
         let mut tap = self.tap.borrow_mut();
         let mut changed = false;
-        if tap.as_ref().is_some_and(|t| !wanted || !t.is_running()) {
+        let running = tap.as_ref().is_some_and(EventTap::is_running);
+        let (remove, start) = tap_action(wanted, tap.is_some(), running);
+        if remove {
             self.current_tap.set(None);
             *tap = None;
             self.shared.forget();
             changed = true;
         }
-        if wanted && tap.is_none() {
+        let mut failed = false;
+        if start {
             self.shared.forget();
             let engine = Engine::new(
                 self.layouts.clone(),
@@ -102,9 +114,16 @@ impl App {
                     changed = true;
                     log::info!("event taps started");
                 }
-                Err(error) => log::warn!("cannot start the event taps: {error}"),
+                Err(error) => {
+                    failed = true;
+                    if !self.tap_failed.get() {
+                        log::warn!("cannot start the event taps: {error}");
+                    }
+                }
             }
         }
+        // The icon shows the failure, so it is redrawn when that changes.
+        changed |= self.tap_failed.replace(failed) != failed;
         changed
     }
 
@@ -134,6 +153,10 @@ impl App {
 
     fn check(&self) {
         self.layouts.refresh_current(self.mtm);
+        // Keys typed under secure input are not seen: the older ones are stale.
+        if ffi::secure_input_enabled() {
+            self.shared.forget();
+        }
         if self.sync_tap() {
             self.refresh_menu();
         }
@@ -145,6 +168,7 @@ impl AppControl for App {
         Status {
             accessibility: permissions::trusted(),
             secure_input: ffi::secure_input_enabled(),
+            running: self.tap.try_borrow().is_ok_and(|tap| tap.is_some()),
             pair: self
                 .layouts
                 .pair()
@@ -304,6 +328,7 @@ fn main() {
     let worker = Worker {
         layouts: layouts.clone(),
         injector: MacInjector::default(),
+        screen: AxSelection::default(),
         keys: current_tap.clone(),
         shared: shared.clone(),
     };
@@ -322,6 +347,7 @@ fn main() {
         current_tap,
         tap: RefCell::new(None),
         menu: OnceCell::new(),
+        tap_failed: Cell::new(false),
     });
 
     app.reload_layouts();
@@ -347,4 +373,24 @@ fn main() {
     app.refresh_menu();
     check_periodically(&app);
     application.run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn taps_follow_the_setting_the_permission_and_their_own_end() {
+        // (wanted, has a tap, it runs) -> (remove, start)
+        for (state, action) in [
+            ((false, false, false), (false, false)),
+            ((true, false, false), (false, true)),
+            ((true, true, true), (false, false)),
+            ((false, true, true), (true, false)),
+            ((true, true, false), (true, true)),
+            ((false, true, false), (true, false)),
+        ] {
+            assert_eq!(tap_action(state.0, state.1, state.2), action, "{state:?}");
+        }
+    }
 }

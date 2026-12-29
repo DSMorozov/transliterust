@@ -20,6 +20,8 @@ use crate::platform::Injector;
 pub const OWN_MARK: i64 = 0x5452_5301;
 /// Marker of re-posted user keys: the tap records them but does not hold them again.
 pub const REPLAY_MARK: i64 = 0x5452_5303;
+/// Marker of a re-posted key that carries a string of its own, not the one of its layout.
+pub const REPLAY_TEXT_MARK: i64 = 0x5452_5304;
 
 const BACKSPACE_CODE: u16 = 51;
 const C_CODE: u16 = 8;
@@ -95,6 +97,25 @@ fn post_own(posts: &[Post]) {
     }
 }
 
+/// The string of a key event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Text {
+    units: [u16; 8],
+    length: u8,
+}
+
+impl Text {
+    pub(crate) fn new(text: &[u16]) -> Self {
+        let mut units = [0; 8];
+        let length = text.len().min(units.len());
+        units[..length].copy_from_slice(&text[..length]);
+        Self {
+            units,
+            length: length as u8,
+        }
+    }
+}
+
 /// What is kept of a held user key, to build it anew later.
 ///
 /// The original event is not re-posted: a marker set on a copy has no effect, and the copy
@@ -106,6 +127,9 @@ pub(crate) struct UserKey {
     pub flags: CGEventFlags,
     pub autorepeat: i64,
     pub t_ns: u64,
+    /// Set when the string is not what the key gives in its layout (text expander,
+    /// dictation): it is then re-posted as it is.
+    pub foreign: Option<Text>,
 }
 
 impl UserKey {
@@ -117,6 +141,7 @@ impl UserKey {
             flags: CGEvent::flags(Some(event)),
             autorepeat: field(CGEventField::KeyboardEventAutorepeat),
             t_ns: CGEvent::timestamp(Some(event)),
+            foreign: None,
         }
     }
 
@@ -133,20 +158,38 @@ impl UserKey {
         );
         // The time of the real press, which the double-tap detector measures.
         CGEvent::set_timestamp(Some(&event), self.t_ns);
-        mark(&event, REPLAY_MARK);
+        match &self.foreign {
+            Some(text) => {
+                // SAFETY: the pointer and length describe the units, which outlive the call.
+                unsafe {
+                    CGEvent::keyboard_set_unicode_string(
+                        Some(&event),
+                        text.length.into(),
+                        text.units.as_ptr(),
+                    );
+                }
+                mark(&event, REPLAY_TEXT_MARK);
+            }
+            None => mark(&event, REPLAY_MARK),
+        }
         Some(event)
     }
 }
 
-/// Re-posts held user keys in order.
-pub(crate) fn post_replay(keys: &[UserKey]) {
+/// Re-posts held user keys in order; returns how many could not be posted.
+pub(crate) fn post_replay(keys: &[UserKey]) -> usize {
     let source = event_source();
+    let mut lost = 0;
     for key in keys {
         match key.rebuild(source.as_deref()) {
             Some(event) => CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event)),
-            None => log::warn!("could not rebuild a held key"),
+            None => {
+                lost += 1;
+                log::warn!("could not rebuild a held key");
+            }
         }
     }
+    lost
 }
 
 /// Types replacement text and shortcuts into the application in front.
@@ -243,6 +286,22 @@ mod tests {
     }
 
     #[test]
+    fn a_rebuilt_key_keeps_a_foreign_string() {
+        let source = event_source();
+        let key = UserKey {
+            kind: CGEventType::KeyDown,
+            code: 0,
+            flags: CGEventFlags(0),
+            autorepeat: 0,
+            t_ns: 1,
+            foreign: Some(Text::new(&['ж' as u16])),
+        };
+        let event = key.rebuild(source.as_deref()).expect("event");
+        assert_eq!(marker(&event), REPLAY_TEXT_MARK);
+        assert_eq!(text(&event), "ж");
+    }
+
+    #[test]
     fn rebuilt_keys_keep_the_key_and_get_the_replay_marker() {
         let source = event_source();
         for (kind, code, flags) in [
@@ -256,6 +315,7 @@ mod tests {
                 flags,
                 autorepeat: 1,
                 t_ns: 12_345,
+                foreign: None,
             };
             let event = key.rebuild(source.as_deref()).expect("event");
             assert_eq!(marker(&event), REPLAY_MARK);

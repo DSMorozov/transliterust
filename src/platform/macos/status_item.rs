@@ -3,16 +3,20 @@
 //! Slice S9 creates one [`MenuBar`] on the main thread and calls [`MenuBar::refresh`]
 //! when the permission or another part of the status changes.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSImage, NSPopover, NSPopoverBehavior, NSStatusBar, NSStatusItem,
-    NSVariableStatusItemLength, NSViewController,
+    NSApplication, NSApplicationActivationOptions, NSImage, NSPopover, NSPopoverBehavior,
+    NSPopoverDidCloseNotification, NSRunningApplication, NSStatusBar, NSStatusItem,
+    NSVariableStatusItemLength, NSViewController, NSWorkspace,
 };
-use objc2_foundation::{NSObject, NSRectEdge, NSString, ns_string};
+use objc2_foundation::{
+    NSNotification, NSNotificationCenter, NSObject, NSRectEdge, NSString, ns_string,
+};
 
 use super::settings_panel::{PanelModel, SettingsPanel};
 use crate::platform::{AppControl, SettingsStore};
@@ -24,14 +28,17 @@ pub enum IconState {
     Off,
     /// The Accessibility permission is missing.
     Warning,
+    /// Switched on and permitted, but the event taps could not be created.
+    Failed,
 }
 
 impl IconState {
     /// The missing permission wins over "off", because the user has to act on it.
-    pub fn of(enabled: bool, accessibility: bool) -> Self {
+    pub fn of(enabled: bool, accessibility: bool, running: bool) -> Self {
         match (accessibility, enabled) {
             (false, _) => Self::Warning,
             (true, false) => Self::Off,
+            (true, true) if !running => Self::Failed,
             (true, true) => Self::Normal,
         }
     }
@@ -39,7 +46,7 @@ impl IconState {
     fn symbol(self) -> &'static str {
         match self {
             Self::Normal | Self::Off => "keyboard",
-            Self::Warning => "exclamationmark.triangle",
+            Self::Warning | Self::Failed => "exclamationmark.triangle",
         }
     }
 
@@ -48,6 +55,7 @@ impl IconState {
             Self::Normal => "transliterust",
             Self::Off => "transliterust: off",
             Self::Warning => "transliterust: permission missing",
+            Self::Failed => "transliterust: cannot watch the keyboard",
         }
     }
 }
@@ -71,7 +79,19 @@ fn show_icon(item: &NSStatusItem, state: IconState, mtm: MainThreadMarker) {
     button.setToolTip(Some(&description));
 }
 
+/// Whether closing the panel must bring the previous application back: not if the user
+/// has already gone elsewhere.
+fn should_give_back(front: Option<i32>, own: i32) -> bool {
+    front == Some(own)
+}
+
+fn own_pid() -> i32 {
+    NSRunningApplication::currentApplication().processIdentifier()
+}
+
 struct ToggleIvars {
+    /// The application that was in front when the panel was opened.
+    previous: RefCell<Option<Retained<NSRunningApplication>>>,
     item: Retained<NSStatusItem>,
     popover: Retained<NSPopover>,
     panel: SettingsPanel,
@@ -89,6 +109,11 @@ define_class!(
         fn toggle_panel(&self, _sender: Option<&AnyObject>) {
             self.toggle();
         }
+
+        #[unsafe(method(panelClosed:))]
+        fn panel_closed(&self, _notification: &NSNotification) {
+            self.give_back();
+        }
     }
 );
 
@@ -96,6 +121,7 @@ impl ToggleTarget {
     fn toggle(&self) {
         let mtm = self.mtm();
         let ToggleIvars {
+            previous,
             item,
             popover,
             panel,
@@ -112,8 +138,28 @@ impl ToggleTarget {
         popover.setContentSize(panel.view().fittingSize());
         // An accessory application must be activated for the popover to get the keyboard
         // (Esc) and to close on a click outside.
+        let front = NSWorkspace::sharedWorkspace()
+            .frontmostApplication()
+            .filter(|app| app.processIdentifier() != own_pid());
+        previous.replace(front);
         NSApplication::sharedApplication(mtm).activate();
         popover.showRelativeToRect_ofView_preferredEdge(button.bounds(), &button, NSRectEdge::MinY);
+    }
+}
+
+impl ToggleTarget {
+    /// Without this the application stays active with no window and typing goes nowhere.
+    fn give_back(&self) {
+        let Some(previous) = self.ivars().previous.take() else {
+            return;
+        };
+        let front = NSWorkspace::sharedWorkspace()
+            .frontmostApplication()
+            .map(|app| app.processIdentifier());
+        if should_give_back(front, own_pid()) {
+            NSApplication::sharedApplication(self.mtm()).yieldActivationToApplication(&previous);
+            previous.activateWithOptions(NSApplicationActivationOptions::empty());
+        }
     }
 }
 
@@ -143,12 +189,23 @@ impl MenuBar {
         popover.setContentViewController(Some(&controller));
 
         let this = ToggleTarget::alloc(mtm).set_ivars(ToggleIvars {
+            previous: RefCell::new(None),
             item,
             popover,
             panel,
         });
         // SAFETY: plain NSObject initialiser.
         let target: Retained<ToggleTarget> = unsafe { msg_send![super(this), init] };
+
+        // SAFETY: the selector takes one NSNotification; `Drop` removes the observer.
+        unsafe {
+            NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
+                &target,
+                sel!(panelClosed:),
+                Some(NSPopoverDidCloseNotification),
+                Some(&target.ivars().popover),
+            );
+        }
 
         if let Some(button) = target.ivars().item.button(mtm) {
             // SAFETY: the action has the signature AppKit expects and the target lives as
@@ -184,6 +241,8 @@ impl Drop for MenuBar {
         // SAFETY: the sender argument is nil.
         unsafe { ivars.popover.performClose(None) };
         NSStatusBar::systemStatusBar().removeStatusItem(&ivars.item);
+        // SAFETY: the observer was added in `new`.
+        unsafe { NSNotificationCenter::defaultCenter().removeObserver(&self.target) };
     }
 }
 
@@ -193,14 +252,27 @@ mod tests {
 
     #[test]
     fn three_states() {
-        assert_eq!(IconState::of(true, true), IconState::Normal);
-        assert_eq!(IconState::of(false, true), IconState::Off);
-        assert_eq!(IconState::of(true, false), IconState::Warning);
-        assert_eq!(IconState::of(false, false), IconState::Warning);
+        assert_eq!(IconState::of(true, true, true), IconState::Normal);
+        assert_eq!(IconState::of(false, true, false), IconState::Off);
+        assert_eq!(IconState::of(true, false, false), IconState::Warning);
+        assert_eq!(IconState::of(false, false, false), IconState::Warning);
     }
 
     #[test]
     fn warning_has_its_own_symbol() {
         assert_ne!(IconState::Warning.symbol(), IconState::Normal.symbol());
+    }
+
+    #[test]
+    fn taps_that_cannot_be_created_show() {
+        assert_eq!(IconState::of(true, true, false), IconState::Failed);
+        assert_ne!(IconState::Failed.symbol(), IconState::Normal.symbol());
+    }
+
+    #[test]
+    fn the_previous_application_returns_only_if_we_are_still_in_front() {
+        assert!(should_give_back(Some(1), 1));
+        assert!(!should_give_back(Some(2), 1));
+        assert!(!should_give_back(None, 1));
     }
 }

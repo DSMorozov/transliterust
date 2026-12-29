@@ -15,7 +15,7 @@ use objc2_core_foundation::{
 };
 
 use crate::core::layout_map::{LayoutMap, LayoutPair};
-use crate::core::types::{LayoutId, Mods};
+use crate::core::types::{KeyStroke, LayoutId, Mods};
 use crate::platform::LayoutProvider;
 use crate::platform::macos::ffi;
 
@@ -127,6 +127,15 @@ impl LayoutProvider for MacLayouts {
             .is_some_and(|pair| pair.get(id).is_some())
     }
 
+    fn char_for(&self, stroke: &KeyStroke) -> Option<char> {
+        let cache = self.shared.cache.load();
+        cache
+            .pair
+            .as_ref()?
+            .get(stroke.layout)?
+            .char_for(stroke.code, stroke.mods)
+    }
+
     /// Immediate on the main thread, otherwise queued to it.
     fn select(&self, id: LayoutId) {
         match MainThreadMarker::new() {
@@ -172,15 +181,20 @@ fn script_of(map: &LayoutMap) -> Script {
 }
 
 /// The pair named by `preferred` if both layouts are enabled and differ; otherwise the
-/// first Latin and the first Cyrillic layout in the order of the system list.
+/// first Latin and the first Cyrillic layout in the order of the system list; otherwise the
+/// only two layouts, whatever their scripts.
 fn select_pair(maps: Vec<LayoutMap>, preferred: Option<&(String, String)>) -> Option<LayoutPair> {
     let by_source = |source: &str| maps.iter().find(|m| m.source_id == source);
     let by_script = |script: Script| maps.iter().find(|m| script_of(m) == script);
     let named = preferred
         .filter(|(a, b)| a != b)
         .and_then(|(a, b)| Some((by_source(a)?, by_source(b)?)));
-    let (first, second) =
-        named.or_else(|| Some((by_script(Script::Latin)?, by_script(Script::Cyrillic)?)))?;
+    let (first, second) = named
+        .or_else(|| Some((by_script(Script::Latin)?, by_script(Script::Cyrillic)?)))
+        .or(match maps.as_slice() {
+            [first, second] => Some((first, second)),
+            _ => None,
+        })?;
     Some(LayoutPair {
         first: first.clone(),
         second: second.clone(),
@@ -350,7 +364,6 @@ fn select_source(source_id: &str) -> Result<(), i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::types::KeyStroke;
 
     fn map(source: &str, letters: &str) -> LayoutMap {
         let mut map = LayoutMap::new(LayoutId(1), source, source);
@@ -402,6 +415,14 @@ mod tests {
         );
         assert!(select_pair(vec![map("en", "asd")], None).is_none());
         assert!(select_pair(Vec::new(), None).is_none());
+    }
+
+    #[test]
+    fn the_only_two_layouts_form_a_pair_whatever_their_scripts() {
+        let two = vec![map("en", "asd"), map("greek", "αβγ")];
+        assert_eq!(sources(select_pair(two, None)), Some(names("en", "greek")));
+        let three = vec![map("en", "asd"), map("de", "asdü"), map("greek", "αβγ")];
+        assert!(select_pair(three, None).is_none());
     }
 
     #[test]

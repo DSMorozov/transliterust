@@ -5,19 +5,21 @@
 //! The buffer does not know about secure input or the layout pair: when either makes the
 //! keys unusable, the producer of the events sends `InputEvent::Interrupted`.
 
-use crate::core::types::{AppKind, EditState, InputEvent, KeyClass, KeyStroke, LineSnapshot};
+use crate::core::types::{
+    AppKind, EditState, InputEvent, KeyClass, KeyStroke, LineSnapshot, SPACE_CODE,
+};
 
 /// Most keys remembered; the oldest are dropped first.
 pub const CAPACITY: usize = 256;
-
-/// Key code of the space bar.
-const SPACE_CODE: u16 = 49;
 
 #[derive(Debug, Default)]
 pub struct TypedLine {
     state: EditState,
     keys: Vec<KeyStroke>,
     boundary: usize,
+    /// The cursor may be inside a word whose start is not known: its keys are not kept,
+    /// so that half a word is never converted.
+    mid_word: bool,
 }
 
 impl TypedLine {
@@ -25,13 +27,24 @@ impl TypedLine {
     pub fn on_event(&mut self, event: &InputEvent, app: AppKind) {
         match *event {
             InputEvent::Key { stroke, class, .. } => match class {
+                // In a terminal or a code editor Option may be the Meta key: the combination
+                // is then a command that can move the cursor or erase text.
+                KeyClass::Character | KeyClass::Space
+                    if stroke.mods.option
+                        && matches!(app, AppKind::Terminal | AppKind::LineCopyEditor) =>
+                {
+                    self.lose();
+                }
+                KeyClass::Character if self.mid_word => self.state = EditState::Typed,
                 KeyClass::Character | KeyClass::Space => {
+                    self.mid_word = false;
                     self.keys.push(stroke);
                     self.state = EditState::Typed;
                     self.trim();
                 }
                 KeyClass::Backspace => self.backspace(),
-                KeyClass::Reset => self.clear(),
+                KeyClass::Reset => self.restart(),
+                KeyClass::Unseen => self.lose(),
             },
             // A terminal click usually leaves the cursor in place: the keys are kept to
             // locate a selection, but they are no longer part of the last word.
@@ -40,7 +53,7 @@ impl TypedLine {
                 self.state = EditState::Suspect;
             }
             InputEvent::MouseDown { .. } | InputEvent::FocusChanged | InputEvent::Interrupted => {
-                self.clear();
+                self.restart();
             }
             InputEvent::LeftShift { .. } | InputEvent::OtherModifier { .. } => {}
         }
@@ -73,6 +86,18 @@ impl TypedLine {
             self.keys.pop();
         }
         self.state = EditState::Typed;
+    }
+
+    /// Forgets the line; the next key starts a word.
+    fn restart(&mut self) {
+        self.clear();
+        self.mid_word = false;
+    }
+
+    /// Forgets the line; the next keys may continue a word that is already on screen.
+    fn lose(&mut self) {
+        self.clear();
+        self.mid_word = true;
     }
 
     fn clear(&mut self) {
@@ -189,6 +214,52 @@ mod tests {
         let mut line = typed(&[1, 2]);
         line.on_event(&key(36, KeyClass::Reset), AppKind::Terminal);
         assert_eq!(line.snapshot(), LineSnapshot::default());
+    }
+
+    #[test]
+    fn after_an_unseen_key_nothing_is_kept_until_a_space_or_a_reset() {
+        let mut line = typed(&[1, 2]);
+        line.on_event(&key(123, KeyClass::Unseen), AppKind::Ordinary);
+        feed(&mut line, AppKind::Ordinary, &[3, 4]);
+        assert!(line.snapshot().last_word().is_empty());
+        backspace(&mut line);
+        feed(&mut line, AppKind::Ordinary, &[5]);
+        assert!(line.snapshot().keys.is_empty());
+        feed(&mut line, AppKind::Ordinary, &[SPACE_CODE, 6]);
+        assert_eq!(codes(line.snapshot().last_word()), [6]);
+
+        for end in [key(36, KeyClass::Reset), CLICK, InputEvent::FocusChanged] {
+            line.on_event(&key(123, KeyClass::Unseen), AppKind::Ordinary);
+            line.on_event(&end, AppKind::Ordinary);
+            feed(&mut line, AppKind::Ordinary, &[7]);
+            assert_eq!(codes(&line.snapshot().keys), [7], "{end:?}");
+        }
+    }
+
+    #[test]
+    fn option_with_a_character_is_a_command_in_terminals_and_code_editors() {
+        let option = InputEvent::Key {
+            stroke: KeyStroke {
+                mods: Mods {
+                    option: true,
+                    ..Mods::default()
+                },
+                ..stroke(11)
+            },
+            class: KeyClass::Character,
+            t_ns: 0,
+        };
+        for app in [AppKind::Terminal, AppKind::LineCopyEditor] {
+            let mut line = typed(&[1, 2]);
+            line.on_event(&option, app);
+            feed(&mut line, app, &[3]);
+            assert!(line.snapshot().keys.is_empty(), "{app:?}");
+        }
+        for app in [AppKind::Ordinary, AppKind::Browser] {
+            let mut line = typed(&[1, 2]);
+            line.on_event(&option, app);
+            assert_eq!(codes(&line.snapshot().keys), [1, 2, 11], "{app:?}");
+        }
     }
 
     #[test]

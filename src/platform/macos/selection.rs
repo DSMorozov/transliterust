@@ -7,11 +7,11 @@
 use std::ptr::NonNull;
 use std::time::{Duration, Instant};
 
-use objc2_application_services::{AXError, AXUIElement};
-use objc2_core_foundation::{CFRetained, CFString, CFType};
+use objc2_application_services::{AXError, AXUIElement, AXValue, AXValueType};
+use objc2_core_foundation::{CFRange, CFRetained, CFString, CFType};
 
-use crate::core::types::Probe;
-use crate::platform::SelectionReader;
+use crate::core::types::{AtCursor, Probe};
+use crate::platform::{ScreenReader, SelectionReader};
 
 /// Longest selection, in UTF-16 units, that is worth converting. A select-all in a terminal
 /// gives millions of characters.
@@ -26,19 +26,78 @@ pub struct AxSelection {}
 
 impl SelectionReader for AxSelection {
     fn read(&self, limit: Duration) -> Probe {
-        let started = Instant::now();
-        // SAFETY: creating the system-wide element has no preconditions.
-        let system = unsafe { AXUIElement::new_system_wide() };
-        set_timeout(&system, limit);
-        let Ok(focused) = attribute(&system, "AXFocusedUIElement") else {
-            return Probe::Unavailable;
-        };
-        let Ok(focused) = focused.downcast::<AXUIElement>() else {
-            return Probe::Unavailable;
-        };
-        set_timeout(&focused, limit.saturating_sub(started.elapsed()));
-        probe_of(attribute(&focused, "AXSelectedText"))
+        match focused_element(limit) {
+            Some(focused) => probe_of(attribute(&focused, "AXSelectedText")),
+            None => Probe::Unavailable,
+        }
     }
+}
+
+impl ScreenReader for AxSelection {
+    /// Reads only the range asked for, never the whole text of the element.
+    fn at_cursor(&self, units: usize, limit: Duration) -> AtCursor {
+        let Some(focused) = focused_element(limit) else {
+            return AtCursor::default();
+        };
+        let Some(range) = selected_range(&focused) else {
+            let answer = probe_of(attribute(&focused, "AXSelectedText"));
+            return AtCursor {
+                selected: matches!(answer, Probe::Text(_)),
+                before: None,
+            };
+        };
+        AtCursor {
+            selected: range.length > 0,
+            before: text_before(&focused, range.location, units),
+        }
+    }
+}
+
+/// The focused element, with the rest of `limit` as its timeout.
+fn focused_element(limit: Duration) -> Option<CFRetained<AXUIElement>> {
+    let started = Instant::now();
+    // SAFETY: creating the system-wide element has no preconditions.
+    let system = unsafe { AXUIElement::new_system_wide() };
+    set_timeout(&system, limit);
+    let focused = attribute(&system, "AXFocusedUIElement").ok()?;
+    let focused = focused.downcast::<AXUIElement>().ok()?;
+    set_timeout(&focused, limit.saturating_sub(started.elapsed()));
+    Some(focused)
+}
+
+fn selected_range(element: &AXUIElement) -> Option<CFRange> {
+    let value = attribute(element, "AXSelectedTextRange").ok()?;
+    let value = value.downcast::<AXValue>().ok()?;
+    let mut range = CFRange {
+        location: 0,
+        length: 0,
+    };
+    // SAFETY: `range` is the structure that belongs to the requested type.
+    let read = unsafe { value.value(AXValueType::CFRange, NonNull::from(&mut range).cast()) };
+    (read && range.location >= 0 && range.length >= 0).then_some(range)
+}
+
+fn text_before(element: &AXUIElement, location: isize, units: usize) -> Option<String> {
+    let take = location.min(isize::try_from(units).ok()?);
+    let mut range = CFRange {
+        location: location - take,
+        length: take,
+    };
+    // SAFETY: `range` is the structure that belongs to the type.
+    let range = unsafe { AXValue::new(AXValueType::CFRange, NonNull::from(&mut range).cast()) }?;
+    let name = CFString::from_static_str("AXStringForRange");
+    let mut value: *const CFType = std::ptr::null();
+    // SAFETY: the parameter is a range, as the attribute requires, and `value` is a valid
+    // place for the result.
+    let error = unsafe {
+        element.copy_parameterized_attribute_value(&name, &range, NonNull::from(&mut value))
+    };
+    if error != AXError::Success {
+        return None;
+    }
+    // SAFETY: a successful copy returns an object that the caller owns.
+    let value = unsafe { CFRetained::from_raw(NonNull::new(value.cast_mut())?) };
+    Some(value.downcast::<CFString>().ok()?.to_string())
 }
 
 fn set_timeout(element: &AXUIElement, limit: Duration) {

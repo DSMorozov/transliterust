@@ -136,7 +136,7 @@ impl PanelModel {
             login_item: status.login_item,
             status_text: text,
             show_settings_button: !status.accessibility,
-            icon: IconState::of(settings.enabled, status.accessibility),
+            icon: IconState::of(settings.enabled, status.accessibility, status.running),
         }
     }
 }
@@ -470,6 +470,7 @@ mod tests {
         assert_eq!(state.icon, IconState::Warning);
 
         fake.status.borrow_mut().accessibility = true;
+        fake.status.borrow_mut().running = true;
         let state = model.view_state();
         assert!(!state.show_settings_button);
         assert_eq!(state.icon, IconState::Normal);

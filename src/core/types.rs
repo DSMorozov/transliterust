@@ -1,5 +1,8 @@
 //! Types shared by the core and the platform layer.
 
+/// Key code of the space bar.
+pub const SPACE_CODE: u16 = 49;
+
 /// Handle of an installed keyboard layout, assigned by the layout provider.
 /// The system identifier string is kept in `LayoutMap::source_id`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -29,9 +32,12 @@ pub enum KeyClass {
     Space,
     /// Backspace without modifiers.
     Backspace,
-    /// Enter, Tab, Esc, arrows, Home/End, forward delete, any Cmd or Ctrl combination,
-    /// Option+Backspace, dead key.
+    /// Enter, Tab, Esc, any Cmd or Ctrl combination, Option+Backspace: the line is over.
     Reset,
+    /// What the key did on screen is unknown and the word may go on: cursor keys, dead keys,
+    /// key repeat, Fn combinations, text that is not what the key gives in the layout.
+    /// Nothing is remembered again until a Space, a click or another reset.
+    Unseen,
 }
 
 /// Input seen by the event tap. Times are in nanoseconds.
@@ -95,6 +101,16 @@ pub enum Probe {
     Unavailable,
 }
 
+/// What is on screen at the cursor, as far as the application tells. The default means
+/// that it tells nothing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AtCursor {
+    /// Some text is selected.
+    pub selected: bool,
+    /// The text just before the cursor or the selection.
+    pub before: Option<String>,
+}
+
 /// Result of converting a selection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Converted {
@@ -141,6 +157,8 @@ pub enum Plan {
 pub struct Status {
     pub accessibility: bool,
     pub secure_input: bool,
+    /// The event taps are in place.
+    pub running: bool,
     /// Names of the two layouts in use.
     pub pair: Option<(String, String)>,
     pub login_item: bool,

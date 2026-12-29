@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use crate::core::layout_map::LayoutPair;
 use crate::core::settings::Settings;
-use crate::core::types::{Chord, LayoutId, OutChar, Probe, Status};
+use crate::core::types::{AtCursor, Chord, KeyStroke, LayoutId, OutChar, Probe, Status};
 
 #[cfg(target_os = "macos")]
 pub mod macos;
@@ -18,6 +18,14 @@ pub trait LayoutProvider {
     fn in_pair(&self, id: LayoutId) -> bool {
         self.pair().is_some_and(|pair| pair.get(id).is_some())
     }
+
+    /// What the key gives in its layout; `None` for a dead key or a layout outside the
+    /// pair. Asked for every key, like `in_pair`.
+    fn char_for(&self, stroke: &KeyStroke) -> Option<char> {
+        self.pair()?
+            .get(stroke.layout)?
+            .char_for(stroke.code, stroke.mods)
+    }
 }
 
 pub trait Injector {
@@ -27,6 +35,11 @@ pub trait Injector {
 
 pub trait SelectionReader {
     fn read(&self, limit: Duration) -> Probe;
+}
+
+pub trait ScreenReader {
+    /// Reads at most `units` UTF-16 units before the cursor.
+    fn at_cursor(&self, units: usize, limit: Duration) -> AtCursor;
 }
 
 pub trait Clipboard {

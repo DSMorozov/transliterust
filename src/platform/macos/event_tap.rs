@@ -26,8 +26,10 @@ use objc2_core_graphics::{
     CGEventTapPlacement, CGEventTapProxy, CGEventType,
 };
 
-use crate::core::types::{InputEvent, KeyClass, KeyStroke, LayoutId, Mods};
-use crate::platform::macos::inject::{OWN_MARK, REPLAY_MARK, UserKey, post_replay};
+use crate::core::types::{InputEvent, KeyClass, KeyStroke, LayoutId, Mods, SPACE_CODE};
+use crate::platform::macos::inject::{
+    OWN_MARK, REPLAY_MARK, REPLAY_TEXT_MARK, Text, UserKey, post_replay,
+};
 
 /// Longest time user keys are held.
 pub const HOLD_LIMIT: Duration = Duration::from_millis(800);
@@ -37,10 +39,12 @@ const PERMISSION_PERIOD: Duration = Duration::from_millis(500);
 const HEALTH_PERIOD: Duration = Duration::from_secs(5);
 
 const LEFT_SHIFT_CODE: u16 = 56;
-const SPACE_CODE: u16 = 49;
 const BACKSPACE_CODE: u16 = 51;
 /// Highest key code of the keys that type characters (the layout tables end there).
 const LAST_CHARACTER_CODE: u16 = 94;
+/// Keys that move the cursor or erase after it: Home, Page Up, forward delete, End, Page
+/// Down and the arrows.
+const CURSOR_CODES: [u16; 9] = [115, 116, 117, 119, 121, 123, 124, 125, 126];
 /// Bits of the event flags that tell the two Shift keys apart (`IOLLEvent.h`).
 const DEVICE_LEFT_SHIFT: u64 = 0x2;
 const DEVICE_RIGHT_SHIFT: u64 = 0x4;
@@ -52,6 +56,9 @@ const DEVICE_RIGHT_SHIFT: u64 = 0x4;
 pub trait TapHandler: Send + 'static {
     /// Layout in which the current key is typed.
     fn current_layout(&mut self) -> LayoutId;
+
+    /// What the key gives in its layout; `None` for a dead key or an unknown layout.
+    fn key_char(&mut self, stroke: &KeyStroke) -> Option<char>;
 
     /// `replayed` marks a user key that was held and re-posted. It belongs to the line
     /// like any other, but cannot start holding: `Flow::Hold` is ignored for it.
@@ -127,17 +134,22 @@ impl Gate {
                 self.mode = Mode::Open;
                 Verdict::Pass
             }
-            Mode::Draining { outstanding, since } => {
+            // `since` stays: typing on must not postpone the limit for a lost key.
+            Mode::Draining { outstanding, .. } => {
                 *outstanding += 1;
-                *since = now;
                 Verdict::Repost(key)
             }
         }
     }
 
     fn on_replayed_key(&mut self) {
+        self.settle(1);
+    }
+
+    /// `keys` of the re-posted keys have come back or never will.
+    fn settle(&mut self, keys: usize) {
         if let Mode::Draining { outstanding, .. } = &mut self.mode {
-            *outstanding = outstanding.saturating_sub(1);
+            *outstanding = outstanding.saturating_sub(keys);
             if *outstanding == 0 {
                 self.mode = Mode::Open;
             }
@@ -184,10 +196,18 @@ impl Core {
     fn on_key(
         &mut self,
         replayed: bool,
-        key: UserKey,
+        mut key: UserKey,
         text: &[u16],
         now: Instant,
     ) -> (Verdict, Option<u64>) {
+        let layout = self.handler.current_layout();
+        let expected = match key.kind {
+            CGEventType::KeyDown => self.handler.key_char(&stroke_of(&key, layout)),
+            _ => None,
+        };
+        if !replayed && is_foreign(&key, text, expected) {
+            key.foreign = Some(Text::new(text));
+        }
         if replayed {
             self.gate.on_replayed_key();
         } else {
@@ -196,8 +216,7 @@ impl Core {
                 return (verdict, None);
             }
         }
-        let layout = self.handler.current_layout();
-        let flow = match translate(&key, text, layout) {
+        let flow = match translate(&key, text, layout, expected, replayed) {
             Some(event) => self.handler.on_event(&event, replayed),
             None => Flow::Continue,
         };
@@ -206,8 +225,12 @@ impl Core {
     }
 }
 
+/// Posts user keys anew and returns how many could not be posted.
+type Poster = Box<dyn Fn(&[UserKey]) -> usize + Send + Sync>;
+
 struct Shared {
     core: Mutex<Core>,
+    post: Poster,
     stop: AtomicBool,
     running: AtomicBool,
 }
@@ -221,8 +244,20 @@ impl Shared {
     fn release(&self, only: Option<u64>) {
         let mut core = self.core();
         if only.is_none_or(|generation| generation == core.gate.generation) {
-            post_replay(&core.gate.release(Instant::now()));
+            let lost = (self.post)(&core.gate.release(Instant::now()));
+            core.gate.settle(lost);
         }
+    }
+
+    fn repost(&self, key: UserKey) {
+        let lost = (self.post)(&[key]);
+        self.core().gate.settle(lost);
+    }
+
+    /// Keys or clicks were possibly missed. Held keys stay held: the worker may still be
+    /// erasing, and releases them itself; otherwise the timer does.
+    fn lost_events(&self) {
+        self.notify(InputEvent::Interrupted);
     }
 
     fn notify(&self, event: InputEvent) {
@@ -287,6 +322,7 @@ impl EventTap {
                 gate: Gate::default(),
                 handler: Box::new(handler),
             }),
+            post: Box::new(post_replay),
             stop: AtomicBool::new(false),
             running: AtomicBool::new(false),
         });
@@ -359,7 +395,7 @@ impl Context {
         if marker == OWN_MARK {
             return true;
         }
-        let key = UserKey::read(kind, event);
+        let mut key = UserKey::read(kind, event);
         let mut units = [0u16; 8];
         let mut length = 0;
         if kind == CGEventType::KeyDown {
@@ -374,10 +410,14 @@ impl Context {
             }
         }
         let text = units.get(..length as usize).unwrap_or_default();
-        let (verdict, started) =
-            self.shared
-                .core()
-                .on_key(marker == REPLAY_MARK, key, text, Instant::now());
+        if marker == REPLAY_TEXT_MARK {
+            key.foreign = Some(Text::new(text));
+        }
+        let replayed = marker == REPLAY_MARK || marker == REPLAY_TEXT_MARK;
+        let (verdict, started) = self
+            .shared
+            .core()
+            .on_key(replayed, key, text, Instant::now());
         if let Some(generation) = started {
             start_hold_timer(&self.shared, generation);
         }
@@ -385,7 +425,7 @@ impl Context {
             Verdict::Pass => true,
             Verdict::Swallow => false,
             Verdict::Repost(key) => {
-                post_replay(&[key]);
+                self.shared.repost(key);
                 false
             }
         }
@@ -409,8 +449,7 @@ impl Context {
         } else {
             self.enable(false);
         }
-        self.shared.release(None);
-        self.shared.notify(InputEvent::Interrupted);
+        self.shared.lost_events();
     }
 
     fn taps(&self) -> impl Iterator<Item = &CFRetained<CFMachPort>> {
@@ -585,15 +624,58 @@ fn run(shared: Arc<Shared>, ready: &mpsc::Sender<Result<RunLoop, TapError>>) {
     context.shared.running.store(false, Ordering::Release);
 }
 
-/// The input event of a key event; `None` for a key going up.
-fn translate(key: &UserKey, text: &[u16], layout: LayoutId) -> Option<InputEvent> {
+fn has(key: &UserKey, flag: CGEventFlags) -> bool {
+    key.flags.0 & flag.0 != 0
+}
+
+fn stroke_of(key: &UserKey, layout: LayoutId) -> KeyStroke {
+    KeyStroke {
+        code: key.code,
+        mods: Mods {
+            shift: has(key, CGEventFlags::MaskShift),
+            caps: has(key, CGEventFlags::MaskAlphaShift),
+            option: has(key, CGEventFlags::MaskAlternate),
+        },
+        layout,
+    }
+}
+
+fn is_shortcut(key: &UserKey) -> bool {
+    has(key, CGEventFlags::MaskCommand) || has(key, CGEventFlags::MaskControl)
+}
+
+/// The character of a string that is exactly one printable character.
+fn printable(text: &[u16]) -> Option<char> {
+    let mut chars = char::decode_utf16(text.iter().copied());
+    match (chars.next(), chars.next()) {
+        (Some(Ok(c)), None) if !c.is_control() => Some(c),
+        _ => None,
+    }
+}
+
+/// A key going down with a string that its layout does not give.
+fn is_foreign(key: &UserKey, text: &[u16], expected: Option<char>) -> bool {
+    key.kind == CGEventType::KeyDown
+        && !is_shortcut(key)
+        && key.code <= LAST_CHARACTER_CODE
+        && printable(text).is_some_and(|c| expected != Some(c))
+}
+
+/// The input event of a key event; `None` for a key going up. `expected` is what the key
+/// gives in the layout.
+fn translate(
+    key: &UserKey,
+    text: &[u16],
+    layout: LayoutId,
+    expected: Option<char>,
+    replayed: bool,
+) -> Option<InputEvent> {
     let t_ns = key.t_ns;
-    let has = |flag: CGEventFlags| key.flags.0 & flag.0 != 0;
     if key.kind == CGEventType::FlagsChanged {
-        let other_held = has(CGEventFlags::MaskCommand)
-            || has(CGEventFlags::MaskControl)
-            || has(CGEventFlags::MaskAlternate)
-            || has(CGEventFlags::MaskSecondaryFn)
+        let other_held = has(key, CGEventFlags::MaskCommand)
+            || has(key, CGEventFlags::MaskControl)
+            || has(key, CGEventFlags::MaskAlternate)
+            || has(key, CGEventFlags::MaskSecondaryFn)
             || key.flags.0 & DEVICE_RIGHT_SHIFT != 0;
         return Some(if key.code == LEFT_SHIFT_CODE && !other_held {
             InputEvent::LeftShift {
@@ -607,42 +689,49 @@ fn translate(key: &UserKey, text: &[u16], layout: LayoutId) -> Option<InputEvent
     if key.kind != CGEventType::KeyDown {
         return None;
     }
-    let mods = Mods {
-        shift: has(CGEventFlags::MaskShift),
-        caps: has(CGEventFlags::MaskAlphaShift),
-        option: has(CGEventFlags::MaskAlternate),
-    };
-    let shortcut = has(CGEventFlags::MaskCommand) || has(CGEventFlags::MaskControl);
     Some(InputEvent::Key {
-        stroke: KeyStroke {
-            code: key.code,
-            mods,
-            layout,
-        },
-        class: classify(key.code, mods, shortcut, text),
+        stroke: stroke_of(key, layout),
+        class: classify(key, text, expected, replayed),
         t_ns,
     })
 }
 
-/// Enter, arrows, function keys and the like give control characters or nothing; a dead
-/// key gives nothing.
-fn classify(code: u16, mods: Mods, shortcut: bool, text: &[u16]) -> KeyClass {
-    if shortcut {
+/// The layout table decides what a key types, and the string of the event must agree with
+/// it. A key re-posted by us is the exception: its string may ignore the modifiers.
+fn classify(key: &UserKey, text: &[u16], expected: Option<char>, replayed: bool) -> KeyClass {
+    if CURSOR_CODES.contains(&key.code) {
+        return KeyClass::Unseen;
+    }
+    if is_shortcut(key) {
         return KeyClass::Reset;
     }
-    match code {
-        SPACE_CODE => KeyClass::Space,
-        BACKSPACE_CODE if !mods.shift && !mods.option => KeyClass::Backspace,
-        BACKSPACE_CODE => KeyClass::Reset,
-        _ => {
-            let mut chars = char::decode_utf16(text.iter().copied());
-            match (chars.next(), chars.next()) {
-                (Some(Ok(c)), None) if code <= LAST_CHARACTER_CODE && !c.is_control() => {
-                    KeyClass::Character
-                }
-                _ => KeyClass::Reset,
-            }
-        }
+    if key.code == BACKSPACE_CODE {
+        let modified = has(key, CGEventFlags::MaskShift) || has(key, CGEventFlags::MaskAlternate);
+        return if modified {
+            KeyClass::Reset
+        } else {
+            KeyClass::Backspace
+        };
+    }
+    let typed = printable(text);
+    // Enter, Tab, Esc, function keys: control characters.
+    if key.code > LAST_CHARACTER_CODE || (typed.is_none() && !text.is_empty()) {
+        return KeyClass::Reset;
+    }
+    let own = replayed && key.foreign.is_none();
+    // A dead key, or text from another program.
+    if expected.is_none() || !(own || typed == expected) {
+        return KeyClass::Unseen;
+    }
+    if has(key, CGEventFlags::MaskSecondaryFn) {
+        KeyClass::Unseen
+    } else if key.code == SPACE_CODE {
+        KeyClass::Space
+    } else if key.autorepeat != 0 {
+        // Most text fields insert a held letter once, or open the accent menu.
+        KeyClass::Unseen
+    } else {
+        KeyClass::Character
     }
 }
 
@@ -659,6 +748,7 @@ mod tests {
             flags: CGEventFlags(flags),
             autorepeat: 0,
             t_ns: ms * 1_000_000,
+            foreign: None,
         }
     }
 
@@ -685,6 +775,10 @@ mod tests {
     impl TapHandler for Recorder {
         fn current_layout(&mut self) -> LayoutId {
             LayoutId(1)
+        }
+
+        fn key_char(&mut self, _stroke: &KeyStroke) -> Option<char> {
+            Some('a')
         }
 
         fn on_event(&mut self, event: &InputEvent, replayed: bool) -> Flow {
@@ -785,7 +879,7 @@ mod tests {
 
     #[test]
     fn left_shift_is_reported_only_alone() {
-        let event = |k| translate(&k, &[], LayoutId(1));
+        let event = |k| translate(&k, &[], LayoutId(1), None, false);
         let t_ns = 7_000_000;
         assert_eq!(
             event(shift(SHIFT_DOWN, 7)),
@@ -813,18 +907,22 @@ mod tests {
         assert_eq!(event(key(CGEventType::KeyUp, 4, 0, 7)), None);
     }
 
+    /// Class of a key going down whose layout gives `expected`.
+    fn class_of(key: &UserKey, text: &str, expected: Option<char>, replayed: bool) -> KeyClass {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        match translate(key, &units, LayoutId(1), expected, replayed) {
+            Some(InputEvent::Key { class, .. }) => class,
+            other => panic!("not a key: {other:?}"),
+        }
+    }
+
     #[test]
     fn keys_are_classified() {
+        // The layout agrees with the string of the event, if that is printable.
         let class = |code, flags: CGEventFlags, text: &str| {
-            let units: Vec<u16> = text.encode_utf16().collect();
-            match translate(
-                &key(CGEventType::KeyDown, code, flags.0, 0),
-                &units,
-                LayoutId(1),
-            ) {
-                Some(InputEvent::Key { class, .. }) => class,
-                other => panic!("not a key: {other:?}"),
-            }
+            let expected = text.chars().next().filter(|c| !c.is_control());
+            let key = key(CGEventType::KeyDown, code, flags.0, 0);
+            class_of(&key, text, expected, false)
         };
         let none = CGEventFlags(0);
         assert_eq!(class(5, none, "g"), KeyClass::Character);
@@ -841,15 +939,169 @@ mod tests {
             class(8, CGEventFlags::MaskControl, "\u{3}"),
             KeyClass::Reset
         );
-        for (code, text) in [(36, "\r"), (48, "\t"), (53, "\u{1b}"), (123, "\u{1c}")] {
+        for (code, text) in [(36, "\r"), (48, "\t"), (53, "\u{1b}")] {
             assert_eq!(class(code, none, text), KeyClass::Reset, "code {code}");
         }
-        assert_eq!(
-            class(117, none, "\u{7f}"),
-            KeyClass::Reset,
-            "forward delete"
-        );
-        assert_eq!(class(14, CGEventFlags::MaskAlternate, ""), KeyClass::Reset);
+        for code in CURSOR_CODES {
+            assert_eq!(class(code, none, "\u{1c}"), KeyClass::Unseen);
+            let with_command = class(code, CGEventFlags::MaskCommand, "\u{1c}");
+            assert_eq!(with_command, KeyClass::Unseen);
+        }
+        // A dead key gives nothing.
+        assert_eq!(class(14, CGEventFlags::MaskAlternate, ""), KeyClass::Unseen);
+    }
+
+    #[test]
+    fn repeats_and_fn_combinations_are_not_counted() {
+        let repeated = |code| UserKey {
+            autorepeat: 1,
+            ..down(code)
+        };
+        let letter = class_of(&repeated(5), "g", Some('g'), false);
+        assert_eq!(letter, KeyClass::Unseen);
+        let space = class_of(&repeated(49), " ", Some(' '), false);
+        assert_eq!(space, KeyClass::Space);
+        let erase = class_of(&repeated(51), "\u{7f}", None, false);
+        assert_eq!(erase, KeyClass::Backspace);
+
+        let globe = CGEventFlags::MaskSecondaryFn.0;
+        let with_fn = key(CGEventType::KeyDown, 14, globe, 0);
+        assert_eq!(class_of(&with_fn, "e", Some('e'), false), KeyClass::Unseen);
+    }
+
+    #[test]
+    fn a_string_that_differs_from_the_layout_is_not_counted() {
+        let expander = down(0);
+        assert_eq!(class_of(&expander, "ж", Some('a'), false), KeyClass::Unseen);
+        assert!(is_foreign(&expander, &['ж' as u16], Some('a')));
+        assert!(!is_foreign(&expander, &['a' as u16], Some('a')));
+        let paste = key(CGEventType::KeyDown, 9, CGEventFlags::MaskCommand.0, 0);
+        assert!(!is_foreign(&paste, &['v' as u16], Some('м')));
+
+        // Our own re-posted key may come with the string of the key without modifiers.
+        let shifted = key(CGEventType::KeyDown, 5, CGEventFlags::MaskShift.0, 0);
+        let own = class_of(&shifted, "g", Some('G'), true);
+        assert_eq!(own, KeyClass::Character);
+        let dead = class_of(&shifted, "e", None, true);
+        assert_eq!(dead, KeyClass::Unseen);
+        let kept = UserKey {
+            foreign: Some(Text::new(&['ж' as u16])),
+            ..down(0)
+        };
+        assert_eq!(class_of(&kept, "ж", Some('a'), true), KeyClass::Unseen);
+    }
+
+    #[test]
+    fn a_held_key_keeps_a_foreign_string() {
+        let (mut core, _seen) = core();
+        let now = Instant::now();
+        double_tap(&mut core, false);
+        core.on_key(false, down(0), &['ж' as u16], now);
+        core.on_key(false, down(0), &['a' as u16], now);
+        let held = core.gate.release(now);
+        assert_eq!(held[0].foreign, Some(Text::new(&['ж' as u16])));
+        assert_eq!(held[1].foreign, None);
+    }
+
+    type Posted = Arc<Mutex<Vec<u16>>>;
+
+    /// Shared state whose re-posted keys are recorded, never posted; `lose` is how many
+    /// of each batch fail.
+    fn shared(lose: usize) -> (Arc<Shared>, Posted) {
+        let (core, _seen) = core();
+        let posted = Posted::default();
+        let record = Arc::clone(&posted);
+        let shared = Arc::new(Shared {
+            core: Mutex::new(core),
+            post: Box::new(move |keys| {
+                record.lock().unwrap().extend(keys.iter().map(|k| k.code));
+                lose.min(keys.len())
+            }),
+            stop: AtomicBool::new(false),
+            running: AtomicBool::new(false),
+        });
+        (shared, posted)
+    }
+
+    fn hold_one_key(shared: &Shared, code: u16) -> u64 {
+        let mut core = shared.core();
+        let generation = core.gate.hold();
+        core.on_key(false, down(code), &[0x61], Instant::now());
+        generation
+    }
+
+    #[test]
+    fn missed_events_do_not_release_held_keys() {
+        let (shared, posted) = shared(0);
+        hold_one_key(&shared, 4);
+        shared.lost_events();
+        assert!(matches!(shared.core().gate.mode, Mode::Holding(_)));
+        assert!(posted.lock().unwrap().is_empty());
+        shared.release(None);
+        assert_eq!(*posted.lock().unwrap(), [4]);
+    }
+
+    #[test]
+    fn the_timer_of_an_older_hold_releases_nothing() {
+        let (shared, posted) = shared(0);
+        let first = hold_one_key(&shared, 4);
+        shared.release(None);
+        shared.core().on_key(true, down(4), &[0x61], Instant::now());
+        let second = hold_one_key(&shared, 5);
+        shared.release(Some(first));
+        assert_eq!(*posted.lock().unwrap(), [4]);
+        shared.release(Some(second));
+        assert_eq!(*posted.lock().unwrap(), [4, 5]);
+    }
+
+    #[test]
+    fn keys_that_cannot_be_posted_are_not_waited_for() {
+        let (shared, _posted) = shared(1);
+        hold_one_key(&shared, 4);
+        shared.release(None);
+        assert!(matches!(shared.core().gate.mode, Mode::Open));
+    }
+
+    #[test]
+    fn typing_on_does_not_extend_the_wait_for_a_lost_key() {
+        let mut gate = Gate::default();
+        let now = Instant::now();
+        gate.hold();
+        gate.on_user_key(down(4), now);
+        gate.release(now);
+        let half = now + HOLD_LIMIT / 2;
+        assert_eq!(gate.on_user_key(down(5), half), Verdict::Repost(down(5)));
+        let later = now + HOLD_LIMIT + Duration::from_millis(1);
+        assert_eq!(gate.on_user_key(down(6), later), Verdict::Pass);
+    }
+
+    #[test]
+    fn keys_typed_while_releasing_stay_in_order() {
+        const KEYS: u16 = 90;
+        let (shared, posted) = shared(0);
+        shared.core().gate.hold();
+        let typist = {
+            let shared = Arc::clone(&shared);
+            thread::spawn(move || {
+                let mut passed = Vec::new();
+                for code in 0..KEYS {
+                    let answer = shared
+                        .core()
+                        .on_key(false, down(code), &[0x61], Instant::now());
+                    match answer.0 {
+                        Verdict::Pass => passed.push(code),
+                        Verdict::Swallow => {}
+                        Verdict::Repost(key) => shared.repost(key),
+                    }
+                }
+                passed
+            })
+        };
+        shared.release(None);
+        let passed = typist.join().unwrap();
+        let mut order = posted.lock().unwrap().clone();
+        order.extend(passed);
+        assert_eq!(order, (0..KEYS).collect::<Vec<_>>());
     }
 
     #[test]

@@ -20,10 +20,12 @@ use crate::core::planner;
 use crate::core::settings::Settings;
 use crate::core::typed_line::TypedLine;
 use crate::core::types::{AppKind, InputEvent, KeyStroke, LayoutId, LineSnapshot, Plan, Probe};
-use crate::platform::{Injector, LayoutProvider};
+use crate::platform::{Injector, LayoutProvider, ScreenReader};
 
 /// Longest wait for the system to report the new layout.
 const SWITCH_LIMIT: Duration = Duration::from_millis(300);
+/// Longest time one reading of the text at the cursor may take.
+const SCREEN_LIMIT: Duration = Duration::from_millis(100);
 /// Time the focused application gets to follow the switch before held keys are re-posted.
 const SETTLE: Duration = Duration::from_millis(50);
 
@@ -173,6 +175,10 @@ impl<L: LayoutProvider + Send + 'static> crate::platform::macos::event_tap::TapH
         self.layouts.current()
     }
 
+    fn key_char(&mut self, stroke: &KeyStroke) -> Option<char> {
+        self.layouts.char_for(stroke)
+    }
+
     fn on_event(
         &mut self,
         event: &InputEvent,
@@ -210,14 +216,15 @@ impl<R: ReleaseKeys> Drop for Finish<'_, R> {
 }
 
 /// Carries out jobs one at a time.
-pub struct Worker<L, I, R> {
+pub struct Worker<L, I, R, S> {
     pub layouts: L,
     pub injector: I,
+    pub screen: S,
     pub keys: R,
     pub shared: Arc<Shared>,
 }
 
-impl<L: LayoutProvider, I: Injector, R: ReleaseKeys> Worker<L, I, R> {
+impl<L: LayoutProvider, I: Injector, R: ReleaseKeys, S: ScreenReader> Worker<L, I, R, S> {
     /// Returns when all senders are gone.
     pub fn run(&self, jobs: &Receiver<Job>) {
         for job in jobs {
@@ -232,7 +239,17 @@ impl<L: LayoutProvider, I: Injector, R: ReleaseKeys> Worker<L, I, R> {
             keys: &self.keys,
             shared: &self.shared,
         };
-        let plan = planner::plan(&job.line, job.app, Probe::NotAsked, &job.pair);
+        let mut plan = planner::plan(&job.line, job.app, Probe::NotAsked, &job.pair);
+        if let Plan::TypeOver { erase, .. } = plan
+            && planner::reads_screen(job.app)
+        {
+            let at = self.screen.at_cursor(erase, SCREEN_LIMIT);
+            plan = planner::check_screen(plan, &job.line, job.app, &at, &job.pair);
+        }
+        // A click, a switch of application or missed keys since the trigger.
+        if self.shared.line().events != job.events {
+            return;
+        }
         let Plan::TypeOver { erase, out, to } = plan else {
             return;
         };
@@ -241,12 +258,12 @@ impl<L: LayoutProvider, I: Injector, R: ReleaseKeys> Worker<L, I, R> {
             "replaced {erase} characters in {:.1} ms",
             job.started.elapsed().as_secs_f64() * 1000.0
         );
-        self.record(&job, erase, to);
+        self.record(&job, to);
         self.switch(to);
     }
 
     /// Updates the line with our own replacement, which the tap does not report.
-    fn record(&self, job: &Job, erase: usize, to: LayoutId) {
+    fn record(&self, job: &Job, to: LayoutId) {
         let new: Vec<KeyStroke> = job
             .line
             .last_word()
@@ -255,7 +272,7 @@ impl<L: LayoutProvider, I: Injector, R: ReleaseKeys> Worker<L, I, R> {
             .collect();
         let mut line = self.shared.line();
         if line.events == job.events {
-            line.typed.replace_tail(erase, &new);
+            line.typed.replace_tail(new.len(), &new);
         } else {
             line.apply(&InputEvent::Interrupted, job.app);
         }
@@ -280,7 +297,7 @@ mod tests {
 
     use super::*;
     use crate::core::layout_map::LayoutMap;
-    use crate::core::types::{Chord, KeyClass, Mods, OutChar};
+    use crate::core::types::{AtCursor, Chord, KeyClass, Mods, OutChar};
 
     const EN: LayoutId = LayoutId(1);
     const RU: LayoutId = LayoutId(2);
@@ -306,6 +323,8 @@ mod tests {
     #[derive(Clone)]
     struct Layouts {
         current: Arc<AtomicU32>,
+        /// The system does not switch.
+        stuck: Arc<AtomicBool>,
         log: Log,
     }
 
@@ -320,7 +339,9 @@ mod tests {
 
         fn select(&self, id: LayoutId) {
             note(&self.log, format!("select {}", id.0));
-            self.current.store(id.0, Ordering::Release);
+            if !self.stuck.load(Ordering::Acquire) {
+                self.current.store(id.0, Ordering::Release);
+            }
         }
     }
 
@@ -349,9 +370,18 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct Screen(Mutex<AtCursor>);
+
+    impl ScreenReader for Screen {
+        fn at_cursor(&self, _units: usize, _limit: Duration) -> AtCursor {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
     struct Rig {
         engine: Engine<Layouts>,
-        worker: Worker<Layouts, Typist, Keys>,
+        worker: Worker<Layouts, Typist, Keys, Screen>,
         jobs: Receiver<Job>,
         log: Log,
         time: u64,
@@ -366,6 +396,7 @@ mod tests {
             let log = Log::default();
             let layouts = Layouts {
                 current: Arc::new(AtomicU32::new(EN.0)),
+                stuck: Arc::default(),
                 log: log.clone(),
             };
             let shared = Arc::new(Shared::default());
@@ -378,6 +409,7 @@ mod tests {
                         log: log.clone(),
                         fail: false,
                     },
+                    screen: Screen::default(),
                     keys: Keys(log.clone()),
                     shared,
                 },
@@ -416,6 +448,13 @@ mod tests {
             }
         }
 
+        fn shows(&self, before: &str, selected: bool) {
+            *self.worker.screen.0.lock().unwrap() = AtCursor {
+                selected,
+                before: Some(before.into()),
+            };
+        }
+
         /// Two short taps of left Shift; returns the answer to each of the four events.
         fn double_shift(&mut self, replayed: bool) -> [bool; 4] {
             [true, false, true, false].map(|down| {
@@ -449,10 +488,12 @@ mod tests {
     fn word_is_replaced_then_layout_switched_then_keys_released() {
         let mut rig = Rig::new();
         rig.typed(&[5, SPACE, 5, 4, SPACE]);
+        rig.shows("g gh ", false);
         assert!(rig.trigger(), "the keys must be held");
         assert_eq!(rig.work(), ["type 3 пр ", "select 2", "release"]);
 
         // A second trigger turns the word back.
+        rig.shows("g пр ", false);
         assert!(rig.trigger());
         assert_eq!(rig.work(), ["type 3 gh ", "select 1", "release"]);
     }
@@ -534,6 +575,41 @@ mod tests {
         rig.engine.layouts.current.store(EN.0, Ordering::Release);
         assert!(!rig.trigger());
         assert_eq!(rig.work(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn nothing_is_typed_when_the_screen_differs_from_the_keys() {
+        let mut rig = Rig::new();
+        rig.typed(&[5, SPACE]);
+        rig.shows("On my way! ", false);
+        assert!(rig.trigger());
+        assert_eq!(rig.work(), ["release"]);
+    }
+
+    #[test]
+    fn a_browser_completion_is_erased_and_the_line_keeps_the_word_length() {
+        let mut rig = Rig::new();
+        rig.shared().front.store(Arc::new(Front {
+            id: "b".into(),
+            kind: AppKind::Browser,
+        }));
+        rig.typed(&[5, SPACE, 4]);
+        rig.shows("h", true);
+        assert!(rig.trigger());
+        assert_eq!(rig.work(), ["type 2 р", "select 2", "release"]);
+        assert_eq!(rig.shared().line().typed.snapshot().keys.len(), 3);
+    }
+
+    #[test]
+    fn keys_are_released_when_the_layout_does_not_switch() {
+        let mut rig = Rig::new();
+        rig.worker.layouts.stuck.store(true, Ordering::Release);
+        rig.typed(&[5]);
+        assert!(rig.trigger());
+        let started = Instant::now();
+        assert_eq!(rig.work(), ["type 1 п", "select 2", "release"]);
+        assert!(started.elapsed() >= SWITCH_LIMIT);
+        assert!(!rig.shared().busy.load(Ordering::Acquire));
     }
 
     #[test]
