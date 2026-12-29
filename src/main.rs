@@ -355,6 +355,10 @@ fn check_periodically(app: &Rc<App>) {
     }
 }
 
+#[expect(
+    clippy::print_stderr,
+    reason = "the log did not start, so stderr is the only place left"
+)]
 fn init_log() {
     let logger = oslog::OsLogger::new("local.transliterust").level_filter(log::LevelFilter::Info);
     if logger.init().is_err() {

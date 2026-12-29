@@ -33,6 +33,10 @@ struct Cache {
 }
 
 impl Cache {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the index counts the input sources of one Mac, far below u32::MAX"
+    )]
     fn id_of(&self, source_id: &str) -> LayoutId {
         self.ids
             .iter()
@@ -282,9 +286,9 @@ unsafe fn translate_key(
             state,
             keyboard,
             0,
-            &mut dead_keys,
+            &raw mut dead_keys,
             units.len(),
-            &mut length,
+            &raw mut length,
             units.as_mut_ptr(),
         )
     };

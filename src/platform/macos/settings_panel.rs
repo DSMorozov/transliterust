@@ -77,6 +77,10 @@ fn header(mtm: MainThreadMarker) -> Retained<NSStackView> {
 }
 
 /// Nearest slider step inside the allowed range.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the value is clamped to the slider range first, so the step count is tiny"
+)]
 fn snap_gap(value: f64) -> u16 {
     let value = value.clamp(f64::from(MIN_GAP_MS), f64::from(MAX_GAP_MS));
     let step = f64::from(GAP_STEP_MS);

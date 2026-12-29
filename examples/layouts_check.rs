@@ -4,6 +4,11 @@
 //! the other layout of the pair and then restores the previous one.
 
 #[cfg(target_os = "macos")]
+#[expect(
+    clippy::print_stdout,
+    clippy::expect_used,
+    reason = "a manual check run from a terminal: it prints its result and may stop"
+)]
 fn main() {
     use std::time::Instant;
 

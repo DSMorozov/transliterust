@@ -114,10 +114,12 @@ impl Text {
         let mut units = [0; MAX_TEXT_UNITS];
         let length = text.len().min(units.len());
         units[..length].copy_from_slice(&text[..length]);
-        Self {
-            units,
-            length: length as u8,
-        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "capped to MAX_TEXT_UNITS (64) above"
+        )]
+        let length = length as u8;
+        Self { units, length }
     }
 }
 
@@ -140,9 +142,14 @@ pub(crate) struct UserKey {
 impl UserKey {
     pub(crate) fn read(kind: CGEventType, event: &CGEvent) -> Self {
         let field = |field| CGEvent::integer_value_field(Some(event), field);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the field holds a virtual key code, which is a 16-bit value"
+        )]
+        let code = field(CGEventField::KeyboardEventKeycode) as u16;
         Self {
             kind,
-            code: field(CGEventField::KeyboardEventKeycode) as u16,
+            code,
             flags: CGEvent::flags(Some(event)),
             autorepeat: field(CGEventField::KeyboardEventAutorepeat),
             t_ns: CGEvent::timestamp(Some(event)),
@@ -241,11 +248,16 @@ mod tests {
             CGEvent::keyboard_get_unicode_string(
                 Some(event),
                 units.len() as _,
-                &mut length,
+                &raw mut length,
                 units.as_mut_ptr(),
             );
         }
-        String::from_utf16_lossy(&units[..length as usize])
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the length is at most the 8 units of the buffer"
+        )]
+        let length = length as usize;
+        String::from_utf16_lossy(&units[..length])
     }
 
     #[test]

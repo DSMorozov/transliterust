@@ -135,6 +135,10 @@ mod tests {
     }
 
     /// The image at `scale` pixels per point, black on transparent.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "WIDTH and HEIGHT are small whole numbers"
+    )]
     fn bitmap(caps: Caps, scale: isize) -> Retained<NSBitmapImageRep> {
         let bitmap = canvas(WIDTH as isize * scale, HEIGHT as isize * scale);
         bitmap.setSize(NSSize::new(WIDTH, HEIGHT));

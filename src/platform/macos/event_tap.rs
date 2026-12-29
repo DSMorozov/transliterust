@@ -482,11 +482,15 @@ impl Context {
                 CGEvent::keyboard_get_unicode_string(
                     Some(event),
                     units.len() as _,
-                    &mut length,
+                    &raw mut length,
                     units.as_mut_ptr(),
                 );
             }
         }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the length is as wide as usize on macOS and is capped to the buffer"
+        )]
         let text = &units[..(length as usize).min(units.len())];
         if marker == REPLAY_TEXT_MARK {
             key.foreign = Some(Text::new(text));
@@ -580,7 +584,7 @@ fn mouse_event(flags: CGEventFlags, t_ns: u64) -> InputEvent {
 fn in_menu_bar(at: CGPoint) -> bool {
     let (mut display, mut found) = (0, 0);
     // SAFETY: room for one display is given.
-    let asked = unsafe { CGGetDisplaysWithPoint(at, 1, &mut display, &mut found) };
+    let asked = unsafe { CGGetDisplaysWithPoint(at, 1, &raw mut display, &raw mut found) };
     asked == CGError::Success
         && found > 0
         && at.y - CGDisplayBounds(display).origin.y < MENU_BAR_HEIGHT
