@@ -5133,6 +5133,34 @@ mod tests {
         assert!(erasing >= 6, "{erasing}");
     }
 
+    /// Artifacts/71: the name of the session stands in the line above the field.
+    #[test]
+    fn a_session_with_a_name_is_replaced_and_turned_back_like_any_other() {
+        let screen = |field: &str| {
+            let rule = "\u{2500}".repeat(112);
+            let upper = "\u{2500}".repeat(98);
+            format!("{upper} tmp-s0-name \u{2500}\n\u{276f}\u{a0}{field}\n{rule}")
+        };
+        let show = |rig: &Rig, field: &str| {
+            *rig.worker.screen.texts.lock().unwrap() = [screen(field)].into();
+        };
+        // The typed line is not known from its start: only the live method can act.
+        let mut rig = Rig::new();
+        front(&rig, GHOSTTY);
+        at_field(&rig, 7);
+        show(&rig, "x gh y");
+        dragged(&mut rig);
+        program_copies(&rig, "gh", None);
+        serve(&mut rig);
+        assert!(rig.worker.follow_up());
+        show(&rig, "x  y");
+        assert_eq!(run_selection(&mut rig), replacing("type 0 пр"));
+        assert_eq!(record(&rig).1[3], REPLACED_LIVE);
+        show(&rig, "x пр y.");
+        let done = run_selection(&mut rig);
+        assert!(done.contains(&"type 2 gh".to_owned()), "{done:?}");
+    }
+
     #[test]
     fn a_screen_without_the_field_leaves_the_typed_line_and_ctrl_e() {
         // "!" mode: the sign of the row is not the prompt sign.
