@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Checks to pass before a change goes to main: format, lints, tests, Info.plist.
+# Installs nothing. Run from anywhere inside the repository: scripts/check.sh
+#
+# The pre-push hook (.githooks/pre-push) runs this script. On a fresh clone enable it once:
+#     git config core.hooksPath .githooks
+# To push without the checks on purpose: git push --no-verify
+set -euo pipefail
+
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+if ! command -v cargo >/dev/null 2>&1; then
+    PATH="$HOME/.cargo/bin:$PATH"
+fi
+
+failed=0
+
+step() {
+    local name=$1
+    shift
+    if "$@"; then
+        echo "check: ok      $name"
+    else
+        echo "check: FAILED  $name"
+        failed=1
+    fi
+}
+
+step "format" cargo fmt --check
+step "clippy" cargo clippy --all-targets --locked -- -D warnings
+step "tests" cargo test --locked
+step "Info.plist" plutil -lint packaging/Info.plist
+
+exit "$failed"
