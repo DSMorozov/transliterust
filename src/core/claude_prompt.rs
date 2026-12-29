@@ -72,8 +72,9 @@ fn is_rule(row: &str) -> bool {
 
 /// Whether `row` is the upper line of the frame with a session name in it, `width` being the
 /// length of the plain line under the field: at least `MIN_RULE` of `RULE`, a blank, the name, a
-/// blank and at least one `RULE`, together as wide as that line. An ASCII character of the name
-/// takes one column; how wide any other is shown is not measured: none, one or two.
+/// blank and one `RULE` (measured; with more, a centred divider of other output would pass),
+/// together as wide as that line. A character of the name counts as `one_column` says; how wide
+/// any other is shown is not measured: none, one or two.
 ///
 /// A name that leaves fewer than `MIN_RULE` in front of it is refused: what the program does
 /// with a very long name has not been measured.
@@ -99,13 +100,20 @@ fn is_named_rule(row: &str, width: usize) -> bool {
         .iter()
         .skip(1)
         .any(|word| word.chars().count() > 1 && word.chars().all(|c| c == RULE));
-    let ascii = name.chars().filter(char::is_ascii).count();
-    let other = name.chars().count() - ascii;
+    let narrow = name.chars().filter(|&c| one_column(c)).count();
+    let other = name.chars().count() - narrow;
     lead >= MIN_RULE
-        && tail >= 1
+        && tail == 1
         && !name.trim().is_empty()
         && !second_label
-        && (frame + ascii..=frame + ascii + 2 * other).contains(&width)
+        && (frame + narrow..=frame + narrow + 2 * other).contains(&width)
+}
+
+/// ASCII, and the letters of the Latin, Greek and Cyrillic scripts: one column each.
+fn one_column(c: char) -> bool {
+    c.is_ascii()
+        || (c.is_alphabetic()
+            && matches!(c, '\u{c0}'..='\u{24f}' | '\u{370}'..='\u{52f}' | '\u{1e00}'..='\u{1fff}'))
 }
 
 #[cfg(test)]
@@ -213,13 +221,16 @@ mod tests {
             named(20, "name", 1),
             named(108, "name", 1),
             // Two labels.
-            format!("{} one {} two {}", line(40), line(50), line(12)),
+            format!("{} one {} two {}", line(40), line(61), line(1)),
+            // A centred divider of other output, as wide as the line under the field.
+            format!("{} label {}", line(52), line(53)),
+            format!("{} label {}", line(103), line(2)),
             // Output with a long run of the line character.
             format!("{} total", line(108)),
             format!("total {}", line(108)),
             format!("{}name{}", line(100), line(8)),
             format!("{} name", line(107)),
-            named(100, " ", 11),
+            named(108, " ", 1),
         ] {
             assert!(!found(&upper, 112), "{upper}");
         }
@@ -230,6 +241,36 @@ mod tests {
             named(105, "name", 1)
         );
         assert_eq!(input_field(&text), None);
+    }
+
+    #[test]
+    fn latin_greek_and_cyrillic_letters_take_one_column_each() {
+        for name in ["проверка имени", "Žluťoučký Ünï", "αβγ delta"] {
+            let width = 43 + name.chars().count();
+            for (columns, accepted) in [(width - 1, false), (width, true), (width + 1, false)] {
+                assert_eq!(
+                    found(&named(40, name, 1), columns),
+                    accepted,
+                    "{name} {columns}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_wide_character_takes_from_none_to_two_columns() {
+        for (columns, accepted) in [(42, false), (43, true), (47, true), (48, false)] {
+            assert_eq!(found(&named(40, "名前", 1), columns), accepted, "{columns}");
+        }
+    }
+
+    #[test]
+    fn blanks_at_the_end_of_a_frame_line_do_not_count() {
+        for upper in [line(40), named(30, "name", 1)] {
+            let text = format!("{upper}   \n{PROMPT}x\n{}  ", line(37));
+            assert_eq!(input_field(&text).unwrap(), ["x"], "{upper}");
+            assert_eq!(width(&text), if upper == line(40) { 36 } else { 33 });
+        }
     }
 
     #[test]
