@@ -20,3 +20,20 @@ objc2-core-graphics = "0.3.2"
 objc2-foundation = "0.3.2"
 objc2-service-management = "0.3.2"
 oslog = "0.2.0"
+
+# Checked by scripts/check.sh with `-D warnings`. Tests may unwrap and panic (see clippy.toml).
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+todo = "warn"
+unimplemented = "warn"
+dbg_macro = "warn"
+print_stdout = "warn"
+print_stderr = "warn"
+cast_possible_truncation = "warn"
+borrow_as_ptr = "warn"

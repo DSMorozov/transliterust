@@ -1,0 +1,5 @@
+# The lints themselves are in Cargo.toml. Here: what test code is allowed to do.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-print-in-tests = true
