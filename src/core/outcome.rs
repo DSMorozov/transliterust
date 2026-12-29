@@ -140,6 +140,7 @@ names!(
         /// Ctrl+E is needed, and a blank that the screen does not show may be at the end.
         BlankNotExcluded = "screen_cannot_exclude_blank_at_end",
         NothingKept = "terminal_no_typed_keys_for_this_drag",
+        CursorUnseen = "screen_cannot_show_where_the_cursor_is",
         TooShort = "drag_selection_too_short",
         DoubleClick = "terminal_double_click_selection_not_readable",
         NoMemoryHere = "no_field_memory_in_this_application",

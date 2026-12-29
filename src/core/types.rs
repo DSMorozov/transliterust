@@ -131,6 +131,10 @@ pub struct LineSnapshot {
     /// Since a click, only keys that do not show where the cursor is: spaces, or typing that
     /// was erased again.
     pub cursor_adrift: bool,
+    /// Number of keys before the first one typed after the latest click that keys followed.
+    pub click_at: Option<usize>,
+    /// The keys were taken up again, and were the whole line when they were kept.
+    pub was_whole: bool,
     /// Everything on the current input line was typed since a plain Enter or Ctrl+C, so
     /// `keys` is the whole line and reaches its end. Trusted in terminals only.
     pub known_from_start: bool,

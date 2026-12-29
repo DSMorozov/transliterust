@@ -55,6 +55,8 @@ const SELECTION_HOLD: Duration = Duration::from_secs(3);
 pub const SCREEN_SETTLE: Duration = Duration::from_millis(550);
 /// Longest wait for a screen text that is new enough and the same twice.
 const SCREEN_WAIT: Duration = Duration::from_millis(1200);
+/// Longest time the keys of a terminal line are kept while another application is in front.
+const TERMINAL_KEPT: Duration = Duration::from_secs(5 * 60);
 /// Text read on each side of the cursor to see whether anything is selected, in UTF-16 units.
 const CURSOR_PROOF_UNITS: usize = 200;
 /// Pause between two looks at a late copy or paste.
@@ -106,8 +108,15 @@ pub struct Line {
     home: Option<FieldId>,
     /// When a key, a paste by mouse or our own typing may last have changed the text.
     changed: Option<Instant>,
-    /// The last key of the line was typed in a terminal.
+    /// The last key of the line was typed in a terminal whose keys are kept over a switch.
     in_terminal: bool,
+    /// A button went down in a terminal, and it is not yet known what that did.
+    open_press: bool,
+    /// Since the last key, a button press may have moved the cursor.
+    stirred: bool,
+    /// A button went down in another application since the last switch by keys: it may have
+    /// been the click that brought the terminal back.
+    pressed_outside: bool,
 }
 
 /// What is kept for a field that was left.
@@ -116,7 +125,20 @@ enum Remembered {
     Word(LineSnapshot),
     Replaced(Replaced),
     /// The keys of a terminal line, to be proven by the screen.
-    Terminal(Vec<KeyStroke>),
+    Terminal(Kept),
+}
+
+/// The keys of a terminal line that was left. They are kept only until anything that can move
+/// the cursor or change the line reaches a terminal: any key but the switch itself, Cmd+C and
+/// the input source shortcut, or a paste by mouse.
+#[derive(Clone, Debug)]
+struct Kept {
+    keys: Vec<KeyStroke>,
+    /// They were the whole line, in its order.
+    whole: bool,
+    /// A button press since the last of them may have moved the cursor.
+    stirred: bool,
+    at: Instant,
 }
 
 /// Text that was put in place of other text, the unit a second trigger turns back.
@@ -130,6 +152,7 @@ struct Replaced {
 
 impl Line {
     fn apply(&mut self, event: &InputEvent, app: AppKind) {
+        self.note_cursor(event, app);
         match event {
             InputEvent::MouseDown { .. }
             | InputEvent::FocusChanged
@@ -187,6 +210,69 @@ impl Line {
         self.typed.on_event(event, app);
     }
 
+    /// Follows what may have moved the cursor of a terminal, before the event is applied.
+    fn note_cursor(&mut self, event: &InputEvent, app: AppKind) {
+        let switch = matches!(
+            event,
+            InputEvent::Key {
+                class: KeyClass::Switch,
+                ..
+            }
+        );
+        match event {
+            InputEvent::MouseDown { .. } => {
+                self.conclude_press();
+                if app == AppKind::Terminal {
+                    self.open_press = true;
+                } else {
+                    self.pressed_outside = true;
+                }
+            }
+            InputEvent::FocusChanged => {
+                self.conclude_press();
+                if app == AppKind::Terminal && self.pressed_outside {
+                    self.stir();
+                }
+            }
+            _ if switch => {
+                self.conclude_press();
+                self.pressed_outside = false;
+            }
+            InputEvent::Key { .. } => {
+                self.open_press = false;
+                self.stirred = false;
+                if app == AppKind::Terminal {
+                    self.drop_kept();
+                }
+            }
+            InputEvent::MouseEdit { .. } if app == AppKind::Terminal => self.drop_kept(),
+            _ => {}
+        }
+    }
+
+    /// A press that did not become a drag with a copy may have moved the cursor. (A drag does
+    /// not move it: see `cursor_after_keys`.)
+    fn conclude_press(&mut self) {
+        let copied = self.drag.is_some_and(|watch| watch.has_copy());
+        if std::mem::take(&mut self.open_press) && !copied {
+            self.stir();
+        }
+    }
+
+    fn stir(&mut self) {
+        self.stirred = true;
+        self.memory.for_each_mut(|content| {
+            if let Remembered::Terminal(kept) = content {
+                kept.stirred = true;
+            }
+        });
+    }
+
+    fn drop_kept(&mut self) {
+        self.memory
+            .retain(|content| !matches!(content, Remembered::Terminal(_)));
+    }
+
     /// Keeps what a second trigger would act on for the field that is being left.
     fn park(&mut self) {
         let Some(field) = self.field else {
@@ -221,13 +307,20 @@ impl Line {
         let Some(home) = self.home else {
             return;
         };
-        let keys = self.typed.snapshot().keys;
-        if keys.is_empty() {
+        let line = self.typed.snapshot();
+        // Keys typed after a click may not be where the cursor is.
+        if line.keys.is_empty() || line.cursor_unsure || line.cursor_adrift {
             self.memory.remove(home);
-        } else {
-            self.memory
-                .put(home, Remembered::Terminal(keys), Instant::now());
+            return;
         }
+        let now = Instant::now();
+        let kept = Kept {
+            whole: line.known_from_start || line.was_whole,
+            keys: line.keys,
+            stirred: self.stirred,
+            at: now,
+        };
+        self.memory.put(home, Remembered::Terminal(kept), now);
     }
 
     /// Drops the current line only, not what is kept for other fields.
@@ -379,6 +472,8 @@ pub struct Operation {
     task: Task,
     /// See `Line::drag`; only with something typed.
     dragged: bool,
+    /// See `Line::stirred`.
+    stirred: bool,
     started: Instant,
     /// The record of this trigger, filled in as the operation goes.
     details: Cell<Details>,
@@ -501,6 +596,21 @@ impl<L: LayoutProvider> Engine<L> {
             _ => event,
         };
         let mut line = self.shared.line();
+        // The one terminal whose screen is read, and so the one whose keys are kept.
+        let shows_screen = front.kind == AppKind::Terminal
+            && planner::terminal_replaces(&front.id).is_some_and(|rule| rule.screen_text);
+        // Nothing is kept of what may have been typed as a secret.
+        if matches!(
+            seen,
+            InputEvent::FocusChanged
+                | InputEvent::Key {
+                    class: KeyClass::Switch,
+                    ..
+                }
+        ) && (self.secure_input)()
+        {
+            line.apply(&InputEvent::Interrupted, front.kind);
+        }
         let active = settings.enabled && !settings.excluded_apps.contains(&front.id);
         if matches!(
             seen,
@@ -543,10 +653,8 @@ impl<L: LayoutProvider> Engine<L> {
                 ..
             }
         ) {
-            line.in_terminal = front.kind == AppKind::Terminal;
+            line.in_terminal = shows_screen;
         }
-        let shows_screen =
-            planner::terminal_replaces(&front.id).is_some_and(|rule| rule.screen_text);
         if active && front.kind == AppKind::Terminal {
             match event {
                 // The clipboard is never asked here: the taps must not wait for it.
@@ -643,6 +751,7 @@ impl<L: LayoutProvider> Engine<L> {
             .is_some_and(|watch| !snapshot.keys.is_empty() || (shows_screen && watch.has_copy()));
         let job = Job::Operation(Box::new(Operation {
             dragged,
+            stirred: line.stirred,
             line: snapshot,
             events: line.events,
             app: front.kind,
@@ -726,12 +835,12 @@ pub trait ReleaseKeys {
     fn extend(&self, time: Duration) -> bool;
 }
 
-/// The one assumption about the cursor: a drag of the mouse leaves the cursor of the program
-/// where it was. So if the drag is the only button press since the last key, the cursor is
-/// still right after the remembered keys. Measured with the cursor at the end of the line
-/// (artifacts/36); in the middle of a line it is still to be confirmed.
-fn cursor_after_keys(clicks: u32) -> bool {
-    clicks == 1
+/// The one assumption about the cursor: a drag of the mouse that the program copied leaves its
+/// cursor where it was. So if every button press since the last key was such a drag, the
+/// cursor is still right after the remembered keys. Measured with the cursor at the end of the
+/// line (artifacts/36); in the middle of a line it is still to be confirmed.
+fn cursor_after_keys(stirred: bool) -> bool {
+    !stirred
 }
 
 /// Why a line is not known from its start.
@@ -891,9 +1000,13 @@ where
         if line.serial != serial || !line.typed.is_empty() {
             return;
         }
-        if let Some(Remembered::Terminal(keys)) = line.memory.get(field, Instant::now()) {
+        if let Some(Remembered::Terminal(kept)) = line.memory.get(field, Instant::now()) {
             line.memory.remove(field);
-            line.typed.take_up(&keys);
+            if kept.at.elapsed() >= TERMINAL_KEPT {
+                return;
+            }
+            line.typed.take_up(&kept.keys, kept.whole);
+            line.stirred |= kept.stirred;
             line.home = Some(field);
             line.in_terminal = true;
         }
@@ -1126,7 +1239,7 @@ where
             let to_end = from_drag || (rule.clicks_move_cursor && job.details.get().clicks > 1);
             let program = from_drag && rule.screen_text;
             // Where the cursor still is, Backspaces erase the typed keys without Ctrl+E.
-            let send_end = to_end && !(program && cursor_after_keys(job.details.get().clicks));
+            let send_end = to_end && !(program && cursor_after_keys(job.stirred));
             // Ctrl+E and Backspaces erase the right text only if the keys are the whole line,
             // in their order, or if the screen shows that the line ends with them.
             let known = job.line.known_from_start;
@@ -1252,8 +1365,12 @@ where
         }
         let typed = planner::typed_text(&job.line.keys, &job.pair).ok_or(Rule::NotInCommand)?;
         // After such a click the screen cannot show where the cursor is.
-        if !send_end && job.line.cursor_adrift {
-            return Err(Rule::BlankNotExcluded);
+        let same_looking = job
+            .line
+            .click_at
+            .is_some_and(|at| job.line.cursor_unsure && planner::place_is_ambiguous(&typed, at));
+        if !send_end && (job.line.cursor_adrift || same_looking) {
+            return Err(Rule::CursorUnseen);
         }
         let rows = self.fresh_field(job)?;
         // Ctrl+E reaches only the end of the first line of a prompt of two.
@@ -1270,7 +1387,7 @@ where
         }
         // Ctrl+E goes behind blanks that the screen does not show. There are none only if the
         // whole line was typed here and the field holds nothing else.
-        let whole = job.line.known_from_start
+        let whole = (job.line.known_from_start || job.line.was_whole)
             && rows
                 .first()
                 .is_some_and(|row| planner::field_is(row, &typed));
@@ -1713,6 +1830,11 @@ where
                 None => line.typed.lose(),
             }
             line.drag = None;
+            // Where the text was typed over, the cursor is after it.
+            if unchanged {
+                line.open_press = false;
+                line.stirred = false;
+            }
             // A click during the operation: the cursor may be anywhere.
             line.replaced = unchanged.then_some((job.events, replaced));
             if unchanged {
@@ -3717,8 +3839,8 @@ mod tests {
         sound(&mut rig, "terminal_text_not_in_typed_command");
         dragged(&mut rig);
         program_copies(&rig, "пр", None);
-        // Two drags since the last key: the line end is sent again.
-        assert_eq!(run_selection(&mut rig)[0], "LineEnd");
+        // Drags that were copied leave the cursor: still no line end.
+        assert!(run_selection(&mut rig)[0].starts_with("type "));
     }
 
     #[test]
@@ -4259,7 +4381,7 @@ mod tests {
             drag_over(&mut rig, "hb"),
             (
                 vec_of(&["beep", "release"]),
-                "screen_cannot_exclude_blank_at_end"
+                "screen_cannot_show_where_the_cursor_is"
             )
         );
         // A character typed and erased again: the line is forgotten.
@@ -4271,5 +4393,226 @@ mod tests {
         on_screen(&rig, &["older gh hb"]);
         let (done, _) = drag_over(&mut rig, "hb");
         assert!(!done.iter().any(|act| act.starts_with("type")), "{done:?}");
+    }
+
+    /// Cmd+Tab to another application and back.
+    fn away_and_back(rig: &mut Rig) {
+        key_event(rig, 48, KeyClass::Switch);
+        front(rig, "org.mozilla.firefox");
+        rig.engine.handle(&InputEvent::FocusChanged, false);
+        // Typing there, in another field, is none of the terminal's business.
+        let terminal = *rig.worker.screen.field.lock().unwrap();
+        at_field(rig, 99);
+        rig.typed(&[5]);
+        serve(rig);
+        *rig.worker.screen.field.lock().unwrap() = terminal;
+        key_event(rig, 48, KeyClass::Switch);
+        front(rig, GHOSTTY);
+        rig.engine.handle(&InputEvent::FocusChanged, false);
+        serve(rig);
+        rig.log.lock().unwrap().clear();
+    }
+
+    fn typed_over(done: &[String]) -> bool {
+        done.iter().any(|act| act.starts_with("type"))
+    }
+
+    /// Nothing may be erased once the cursor may have moved since the keys were kept.
+    #[test]
+    fn kept_keys_are_not_used_once_the_cursor_may_have_moved() {
+        type Happens = fn(&mut Rig);
+        let cases: [(&str, bool, Happens); 8] = [
+            ("left arrow after the return", true, |rig| {
+                key_event(rig, 123, KeyClass::Unseen);
+            }),
+            ("Ctrl+A and a letter", true, |rig| {
+                key_event(rig, 0, KeyClass::Unseen);
+                rig.typed(&[5]);
+            }),
+            ("Ctrl+A and a letter, then away again", true, |rig| {
+                key_event(rig, 0, KeyClass::Unseen);
+                rig.typed(&[5]);
+                away_and_back(rig);
+            }),
+            ("a click into the prompt, away and back", true, |rig| {
+                click(rig);
+                away_and_back(rig);
+            }),
+            ("back by a click, away and back", false, |rig| {
+                away_and_back(rig);
+            }),
+            ("a click, then away and back twice", true, |rig| {
+                click(rig);
+                away_and_back(rig);
+                away_and_back(rig);
+            }),
+            ("Backspace after the return", true, |rig| {
+                key_event(rig, 51, KeyClass::Backspace);
+            }),
+            ("a paste from the menu", true, |rig| {
+                rig.engine.handle(&InputEvent::MouseEdit { t_ns: 0 }, false);
+            }),
+        ];
+        for (name, by_keys, happens) in cases {
+            let mut rig = returned(by_keys);
+            happens(&mut rig);
+            serve(&mut rig);
+            on_screen(&rig, &["older gh hb"]);
+            let (done, why) = drag_back(&mut rig, "hb");
+            assert!(!typed_over(&done), "{name}: {done:?} {why}");
+        }
+        // Clicked into the prompt before leaving.
+        let mut rig = returned_after(click);
+        on_screen(&rig, &["older gh hb"]);
+        assert_eq!(
+            drag_back(&mut rig, "hb").1,
+            "screen_cannot_exclude_blank_at_end"
+        );
+        // A click and more typing before leaving: the order of the keys is not known.
+        let mut rig = returned_after(|rig| {
+            click(rig);
+            rig.typed(&[SPACE, 5]);
+        });
+        on_screen(&rig, &["older gh hb g"]);
+        assert_eq!(
+            drag_back(&mut rig, "hb").1,
+            "terminal_no_typed_keys_for_this_drag"
+        );
+    }
+
+    /// As `returned` by keys, with `before` done in the terminal ahead of leaving.
+    fn returned_after(before: fn(&mut Rig)) -> Rig {
+        let mut rig = Rig::new();
+        front(&rig, GHOSTTY);
+        at_field(&rig, 7);
+        rig.typed(&[5, 4, SPACE, 4, 11]);
+        serve(&mut rig);
+        before(&mut rig);
+        serve(&mut rig);
+        away_and_back(&mut rig);
+        rig
+    }
+
+    #[test]
+    fn kept_keys_are_converted_and_turned_back_after_cmd_tab() {
+        let mut rig = returned_after(|_| {});
+        away_and_back(&mut rig);
+        on_screen(&rig, &["older gh hb"]);
+        let (done, why) = drag_back(&mut rig, "hb");
+        assert_eq!((done, why), (vec_of(&CONVERTED), "accepted_by_screen_text"));
+        assert_eq!(
+            run_selection(&mut rig),
+            ["type 2 hb", "select 1", "release"]
+        );
+    }
+
+    /// A return by click: Ctrl+E is safe only for a line that was typed there from its start.
+    #[test]
+    fn a_return_by_click_converts_a_line_that_was_whole() {
+        for (field, converted) in [("gh hbgh", true), ("older gh hbgh", false)] {
+            let mut rig = Rig::new();
+            front(&rig, GHOSTTY);
+            at_field(&rig, 7);
+            interrupt(&mut rig);
+            rig.typed(&[5, 4, SPACE, 4, 11, 5, 4]);
+            serve(&mut rig);
+            click(&mut rig);
+            front(&rig, "org.mozilla.firefox");
+            rig.engine.handle(&InputEvent::FocusChanged, false);
+            click(&mut rig);
+            front(&rig, GHOSTTY);
+            rig.engine.handle(&InputEvent::FocusChanged, false);
+            serve(&mut rig);
+            rig.log.lock().unwrap().clear();
+            on_screen(&rig, &[field]);
+            let (done, why) = drag_back(&mut rig, "hb");
+            if converted {
+                assert_eq!(done[0], "LineEnd", "{why}");
+                assert_eq!(why, "accepted_by_screen_text");
+            } else {
+                assert_eq!(why, "screen_cannot_exclude_blank_at_end");
+                assert!(!typed_over(&done));
+            }
+        }
+    }
+
+    #[test]
+    fn a_second_drag_is_taken_after_one_that_was_copied() {
+        let mut rig = switched();
+        on_screen(&rig, &["older gh hb"]);
+        assert_eq!(
+            drag_over(&mut rig, "bb").1,
+            "terminal_text_not_in_typed_command"
+        );
+        assert_eq!(drag_over(&mut rig, "hb").0, CONVERTED);
+        // A press that copied nothing may have been a click.
+        let mut rig = switched();
+        on_screen(&rig, &["older gh hb"]);
+        dragged(&mut rig);
+        serve(&mut rig);
+        assert_eq!(
+            drag_over(&mut rig, "hb").1,
+            "screen_cannot_exclude_blank_at_end"
+        );
+    }
+
+    #[test]
+    fn a_letter_typed_beside_an_equal_one_hides_the_cursor() {
+        for known in [false, true] {
+            let mut rig = switched();
+            if known {
+                interrupt(&mut rig);
+                rig.typed(&[5, 4, SPACE, 4, 11]);
+                serve(&mut rig);
+            }
+            click(&mut rig);
+            rig.typed(&[11]);
+            serve(&mut rig);
+            on_screen(&rig, &["gh hbb"]);
+            let (done, why) = drag_over(&mut rig, "hbb");
+            assert_eq!(why, "screen_cannot_show_where_the_cursor_is");
+            assert!(!typed_over(&done));
+        }
+    }
+
+    #[test]
+    fn keys_are_kept_only_for_the_terminal_that_is_read_and_not_for_long() {
+        fn kept(rig: &Rig) -> usize {
+            let mut line = rig.shared().line();
+            let mut count = 0;
+            line.memory.for_each_mut(|content| {
+                count += usize::from(matches!(content, Remembered::Terminal(_)));
+            });
+            count
+        }
+        for (id, expected) in [(GHOSTTY, 1), (TERMINAL, 0)] {
+            let mut rig = Rig::new();
+            front(&rig, id);
+            at_field(&rig, 7);
+            rig.typed(&[4, 11]);
+            serve(&mut rig);
+            key_event(&mut rig, 48, KeyClass::Switch);
+            assert_eq!(kept(&rig), expected, "{id}");
+        }
+        // Secure input when leaving.
+        let mut rig = Rig::with_secure(|| true);
+        front(&rig, GHOSTTY);
+        at_field(&rig, 7);
+        rig.typed(&[4, 11]);
+        serve(&mut rig);
+        rig.engine.handle(&InputEvent::FocusChanged, false);
+        assert_eq!(kept(&rig), 0);
+        // Kept too long.
+        let mut rig = returned(true);
+        let old = Instant::now().checked_sub(TERMINAL_KEPT).unwrap();
+        rig.shared().line().memory.for_each_mut(|content| {
+            if let Remembered::Terminal(kept) = content {
+                kept.at = old;
+            }
+        });
+        assert_eq!(
+            drag_back(&mut rig, "hb").1,
+            "terminal_no_typed_keys_for_this_drag"
+        );
     }
 }

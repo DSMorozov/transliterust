@@ -167,6 +167,19 @@ pub fn field_ends_with(rows: &[String], typed: &str) -> bool {
     false
 }
 
+/// Whether the screen would look the same with the keys typed after the click (from `click_at`
+/// on) standing earlier than at the end: they and some end of the text before them read the
+/// same in either order, as with a letter typed next to an equal one.
+pub fn place_is_ambiguous(typed: &str, click_at: usize) -> bool {
+    let typed: Vec<char> = comparable(typed).chars().collect();
+    let (before, after) = typed.split_at(click_at.min(typed.len()));
+    !after.is_empty()
+        && (1..=before.len()).any(|length| {
+            let end = &before[before.len() - length..];
+            [end, after].concat() == [after, end].concat()
+        })
+}
+
 /// Whether the single row of the field holds exactly the typed text, blanks at its end aside.
 pub fn field_is(row: &str, typed: &str) -> bool {
     comparable(row.trim_end()) == comparable(typed.trim_end())

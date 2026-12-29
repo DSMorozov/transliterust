@@ -51,6 +51,16 @@ impl<T: Clone> FieldMemory<T> {
             .retain(|(_, stored, _)| now.duration_since(*stored) < IDLE_LIMIT);
     }
 
+    pub fn retain(&mut self, keep: impl Fn(&T) -> bool) {
+        self.entries.retain(|(.., content)| keep(content));
+    }
+
+    pub fn for_each_mut(&mut self, mut change: impl FnMut(&mut T)) {
+        for (.., content) in &mut self.entries {
+            change(content);
+        }
+    }
+
     pub fn clear(&mut self) {
         self.entries.clear();
     }

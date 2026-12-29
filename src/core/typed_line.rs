@@ -29,6 +29,10 @@ pub struct TypedLine {
     cursor_unsure: bool,
     /// See `LineSnapshot::cursor_adrift`.
     cursor_adrift: bool,
+    /// See `LineSnapshot::click_at`.
+    click_at: Option<usize>,
+    /// See `LineSnapshot::was_whole`.
+    was_whole: bool,
     /// See `LineSnapshot::known_from_start`.
     known_from_start: bool,
     /// An Enter was pressed on a line that was not known: it may have been taken by something
@@ -56,6 +60,10 @@ impl TypedLine {
                     // Typed after a click: it may have gone into the middle of the line.
                     let clicked = self.state == EditState::Suspect && !self.keys.is_empty();
                     self.cursor_unsure |= clicked;
+                    if clicked {
+                        self.click_at = Some(self.keys.len());
+                    }
+                    self.was_whole = false;
                     // A space does not show where it went.
                     self.cursor_adrift =
                         class == KeyClass::Space && (self.cursor_adrift || clicked);
@@ -104,6 +112,7 @@ impl TypedLine {
                 self.switched_away = true;
             }
             InputEvent::MouseEdit { .. } => {
+                self.was_whole = false;
                 self.known_from_start = false;
                 self.enter_seen = false;
                 self.switched_away = false;
@@ -135,12 +144,13 @@ impl TypedLine {
 
     /// Takes up the keys of a terminal line again after another application was in front. The
     /// line is not known: only the screen can show that they are still there.
-    pub fn take_up(&mut self, keys: &[KeyStroke]) {
+    pub fn take_up(&mut self, keys: &[KeyStroke], was_whole: bool) {
         self.restart();
         self.replace_tail(0, keys);
         self.boundary = self.keys.len();
         self.state = EditState::Suspect;
         self.switched_away = true;
+        self.was_whole = was_whole;
     }
 
     /// Copy of the remembered line.
@@ -151,6 +161,8 @@ impl TypedLine {
             boundary: self.boundary,
             cursor_unsure: self.cursor_unsure,
             cursor_adrift: self.cursor_adrift,
+            click_at: self.click_at,
+            was_whole: self.was_whole,
             known_from_start: self.known_from_start,
             switched_away: self.switched_away,
         }
@@ -192,6 +204,7 @@ impl TypedLine {
     }
 
     fn backspace(&mut self) {
+        self.was_whole = false;
         // Erasing across a boundary means the cursor position is not known well enough
         // to keep the older keys.
         if self.keys.len() == self.boundary {
@@ -219,6 +232,8 @@ impl TypedLine {
         self.boundary = 0;
         self.cursor_unsure = false;
         self.cursor_adrift = false;
+        self.click_at = None;
+        self.was_whole = false;
         self.known_from_start = false;
         self.enter_seen = false;
         self.state = EditState::Unknown;
@@ -229,6 +244,7 @@ impl TypedLine {
         self.known_from_start &= excess == 0;
         self.keys.drain(..excess);
         self.boundary = self.boundary.saturating_sub(excess);
+        self.click_at = self.click_at.map(|at| at.saturating_sub(excess));
     }
 }
 
