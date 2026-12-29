@@ -1125,6 +1125,7 @@ where
         });
         let (miss, note) = (copied.miss, copied.from_empty_selection);
         let had_text = matches!(copied.probe, Probe::Text(_));
+        let several = matches!(&copied.probe, Probe::Text(text) if planner::several_lines(text));
         let probe = planner::selected_text(
             copied,
             planner::CopyFacts {
@@ -1142,6 +1143,10 @@ where
             (Probe::Empty, _) if had_text => Read::BlankCopy,
             (Probe::Empty, _) => Read::CopyNothing,
             (Probe::Unavailable, _) if had_text && vscode => Read::NoEditorNote,
+            (Probe::Unavailable, _) if had_text && several => {
+                job.left(Rule::LinesNotProven);
+                Read::LinesNotOnAllowList
+            }
             (Probe::Unavailable, _) if had_text => Read::NotOnAllowList,
             (Probe::Unavailable, _) => Read::CopyUnusable,
         });
@@ -2079,13 +2084,15 @@ mod tests {
     fn the_clipboard_is_asked_where_accessibility_cannot_be_trusted() {
         let mut rig = Rig::new();
         front(&rig, "com.google.Chrome");
-        // Several lines cannot be the current line.
+        // With a reported range several lines are the selection.
         click(&mut rig);
+        rig.shows("", true);
         copies(&rig, Probe::Text("gh\ngh".into()), None);
         assert_eq!(
             run_selection(&mut rig),
             ["Copy", "Paste", "pasted \"пр\\nпр\"", "select 2", "release"]
         );
+        rig.shows("", false);
         // A single line may be the one at the cursor: nothing is reported, so the sound.
         for line in ["gh", "gh\n"] {
             click(&mut rig);
@@ -2895,6 +2902,7 @@ mod tests {
                 "selection_cannot_be_used"
             ]
         );
+        rig.shows("", true);
         assert_eq!(
             run(&mut rig, Probe::Text("12\n34".into()))[1..],
             ["copy", "nothing", "nothing_to_convert"]
@@ -3403,5 +3411,42 @@ mod tests {
         click(&mut rig);
         selected(&rig, "ри");
         assert_eq!(run_selection(&mut rig)[0], "type 4 hbgh");
+    }
+
+    #[test]
+    fn several_copied_lines_need_proof_of_a_selection() {
+        for (id, proven, converted) in [
+            ("com.google.Chrome", false, false),
+            ("com.google.Chrome", true, true),
+            (TEXTEDIT, false, true),
+        ] {
+            let mut rig = Rig::new();
+            front(&rig, id);
+            click(&mut rig);
+            *rig.worker.screen.at.lock().unwrap() = AtCursor {
+                selected: proven,
+                ..AtCursor::default()
+            };
+            accessibility(&rig, Probe::Unavailable);
+            copies(&rig, Probe::Text("gh\nhg".into()), None);
+            let done = run_selection(&mut rig);
+            assert_eq!(
+                done.contains(&"beep".to_owned()),
+                !converted,
+                "{id} {done:?}"
+            );
+            if !converted {
+                let (record, names) = record(&rig);
+                assert_eq!(
+                    names[1..],
+                    [
+                        "several_lines_not_on_allow_list",
+                        "refused",
+                        "several_lines_without_proof_of_selection"
+                    ]
+                );
+                assert!(!record.to_string().contains("gh"));
+            }
+        }
     }
 }

@@ -52,9 +52,10 @@ pub fn cursor_without_selection(at: &AtCursor) -> bool {
 
 /// What is really selected, from the copy made with Cmd+C. `Unavailable` asks for the sound.
 ///
-/// Many editors copy the current line when nothing is selected, with or without its line break.
-/// A single line is therefore a selection only with proof: the editor's note, a reported range,
-/// or an application measured not to copy lines. In the VS Code family a copy without the
+/// Many editors copy the current line when nothing is selected, with or without its line break,
+/// and where Cmd+C copies an object (a page element, an event, a shape) several lines come out.
+/// Copied text is therefore a selection only with proof: the editor's note, a reported range,
+/// or an application measured to copy nothing without a selection. In the VS Code family a copy without the
 /// editor note comes from the terminal or another place where pasting would not replace it.
 pub fn selected_text(copied: Copied, facts: CopyFacts) -> Probe {
     let Probe::Text(text) = copied.probe else {
@@ -71,11 +72,15 @@ pub fn selected_text(copied: Copied, facts: CopyFacts) -> Probe {
     if facts.vscode {
         return Probe::Unavailable;
     }
-    let one_line = !text.trim_end_matches(['\n', '\r']).contains(['\n', '\r']);
-    if one_line && !facts.selected && !facts.copies_only_selections {
+    if !facts.selected && !facts.copies_only_selections {
         return Probe::Unavailable;
     }
     Probe::Text(text)
+}
+
+/// Whether the text has a line break inside it.
+pub fn several_lines(text: &str) -> bool {
+    text.trim_end_matches(['\n', '\r']).contains(['\n', '\r'])
 }
 
 /// Time a late paste is waited for in the same place, whatever the user does.
@@ -681,7 +686,7 @@ mod tests {
     }
 
     #[test]
-    fn a_single_copied_line_needs_proof_of_a_selection() {
+    fn copied_text_needs_proof_of_a_selection() {
         let unknown = CopyFacts::default();
         let vscode = CopyFacts {
             vscode: true,
@@ -697,13 +702,12 @@ mod tests {
         };
         let is = |text: &str, note, facts| selected_text(copied(text, note), facts);
         let text = |t: &str| Probe::Text(t.into());
-        for line in ["gh", "gh gh\n", "gh gh\r\n"] {
+        for line in ["gh", "gh gh\n", "gh gh\r\n", "gh\ngh", "gh\r\nhg\r\n"] {
             assert_eq!(is(line, None, unknown), Probe::Unavailable, "{line:?}");
             assert_eq!(is(line, None, measured), text(line));
             assert_eq!(is(line, None, proven), text(line));
         }
         assert_eq!(is("\n", None, unknown), Probe::Empty);
-        assert_eq!(is("gh\ngh", None, unknown), text("gh\ngh"));
         // VS Code: only an editor copy, which says so itself.
         assert_eq!(is("gh\n", Some(false), vscode), text("gh\n"));
         assert_eq!(is("a\nb\n", Some(true), vscode), Probe::Empty);
