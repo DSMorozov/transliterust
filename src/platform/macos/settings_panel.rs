@@ -10,10 +10,10 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSButton, NSControlStateValueOff, NSControlStateValueOn, NSLayoutAttribute, NSSlider,
-    NSStackView, NSSwitch, NSTextField, NSUserInterfaceLayoutOrientation, NSView,
+    NSButton, NSColor, NSControlStateValueOff, NSControlStateValueOn, NSFont, NSLayoutAttribute,
+    NSSlider, NSStackView, NSSwitch, NSTextField, NSUserInterfaceLayoutOrientation, NSView,
 };
-use objc2_foundation::{NSArray, NSEdgeInsets, NSObject, NSString, ns_string};
+use objc2_foundation::{NSArray, NSBundle, NSEdgeInsets, NSObject, NSString, ns_string};
 
 use super::permissions;
 use super::status_item::IconState;
@@ -23,6 +23,9 @@ use crate::platform::{AppControl, SettingsStore};
 
 const PANEL_WIDTH: f64 = 280.0;
 const MARGIN: f64 = 16.0;
+const TITLE_SIZE: f64 = 15.0;
+/// Shown where there is no bundle to take the name from.
+const NAME: &str = "Transliterust";
 
 /// Everything the panel and the icon show at one moment.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,6 +36,44 @@ pub struct ViewState {
     pub status_text: String,
     pub show_settings_button: bool,
     pub icon: IconState,
+}
+
+/// The name and the line under it, from the values of the bundle where there are any.
+fn header_texts(name: Option<String>, version: Option<String>) -> (String, String) {
+    let version = version.unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+    (
+        name.unwrap_or_else(|| NAME.to_owned()),
+        format!("Version {version}, build {}", crate::BUILD_COMMIT),
+    )
+}
+
+fn bundle_string(key: &str) -> Option<String> {
+    NSBundle::mainBundle()
+        .objectForInfoDictionaryKey(&NSString::from_str(key))?
+        .downcast::<NSString>()
+        .ok()
+        .map(|value| value.to_string())
+}
+
+/// The name of the program with its version and build below it. Nothing here takes the keyboard.
+fn header(mtm: MainThreadMarker) -> Retained<NSStackView> {
+    let (name, version) = header_texts(
+        bundle_string("CFBundleName"),
+        bundle_string("CFBundleShortVersionString"),
+    );
+    let name = NSTextField::labelWithString(&NSString::from_str(&name), mtm);
+    name.setFont(Some(&NSFont::boldSystemFontOfSize(TITLE_SIZE)));
+    let version = NSTextField::labelWithString(&NSString::from_str(&version), mtm);
+    version.setFont(Some(&NSFont::systemFontOfSize(
+        NSFont::smallSystemFontSize(),
+    )));
+    version.setTextColor(Some(&NSColor::secondaryLabelColor()));
+    let views: [&NSView; 2] = [&name, &version];
+    let header = NSStackView::stackViewWithViews(&NSArray::from_slice(&views), mtm);
+    header.setOrientation(NSUserInterfaceLayoutOrientation::Vertical);
+    header.setAlignment(NSLayoutAttribute::Leading);
+    header.setSpacing(2.0);
+    header
 }
 
 /// Nearest slider step inside the allowed range.
@@ -316,7 +357,9 @@ impl SettingsPanel {
         let gap_row = row(&[&gap_title, &NSView::new(mtm), &gap_value], mtm);
         let slider_row = row(&[&gap], mtm);
         let login_row = switch_row("Launch at login", &login, mtm);
-        let views: [&NSView; 7] = [
+        let header = header(mtm);
+        let views: [&NSView; 8] = [
+            &header,
             &enabled_row,
             &gap_row,
             &slider_row,
@@ -425,6 +468,26 @@ mod tests {
         let store = Memory::default();
         let model = PanelModel::new(fake.clone(), Box::new(store.clone()));
         (fake, store, model)
+    }
+
+    #[test]
+    fn the_header_takes_the_bundle_values_or_falls_back() {
+        let build = crate::BUILD_COMMIT;
+        assert_eq!(
+            header_texts(Some("Other".into()), Some("2.0".into())),
+            ("Other".into(), format!("Version 2.0, build {build}"))
+        );
+        let (name, version) = header_texts(None, None);
+        assert_eq!(name, "Transliterust");
+        assert_eq!(
+            version,
+            format!("Version {}, build {build}", env!("CARGO_PKG_VERSION"))
+        );
+        // The fallback is the name the bundle gives.
+        let plist = include_str!("../../../packaging/Info.plist");
+        assert!(plist.contains(&format!(
+            "<key>CFBundleName</key>\n    <string>{NAME}</string>"
+        )));
     }
 
     #[test]
