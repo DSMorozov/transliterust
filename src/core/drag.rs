@@ -42,8 +42,8 @@ impl Tracker {
 /// What the clipboard did around one drag, by its change count.
 #[derive(Clone, Copy, Debug)]
 pub struct Watch {
-    /// The count before the copy was expected.
-    before: isize,
+    /// The count when the button went down; `None` if it was not taken in time.
+    before: Option<isize>,
     until: Instant,
     /// The count after the copy, as last seen inside the window.
     copied: Option<isize>,
@@ -60,7 +60,7 @@ pub enum Stale {
 
 impl Watch {
     /// `before`: the count when the button went down; `now`: when it went up.
-    pub fn new(before: isize, now: Instant) -> Self {
+    pub fn new(before: Option<isize>, now: Instant) -> Self {
         Self {
             before,
             until: now + COPY_WINDOW,
@@ -69,15 +69,14 @@ impl Watch {
     }
 
     /// The user copies the selection again: its change of the count is expected too.
-    pub fn expect_again(&mut self, count: isize, now: Instant) {
-        self.before = count;
+    pub fn expect_again(&mut self, now: Instant) {
         self.until = now + COPY_WINDOW;
     }
 
     /// Takes note of the count; true while the window is open.
     pub fn observe(&mut self, count: isize, now: Instant) -> bool {
         let open = now <= self.until;
-        if open && count != self.before {
+        if open && self.before.is_some_and(|before| before != count) {
             self.copied = Some(count);
         }
         open
@@ -87,7 +86,7 @@ impl Watch {
     pub fn check(&self, count: isize) -> Result<(), Stale> {
         match self.copied {
             Some(copied) if copied == count => Ok(()),
-            None if count == self.before => Err(Stale::Unchanged),
+            None if self.before.is_none_or(|before| before == count) => Err(Stale::Unchanged),
             _ => Err(Stale::ChangedAgain),
         }
     }
@@ -117,7 +116,7 @@ mod tests {
     fn only_a_change_inside_the_window_that_stays_counts() {
         let start = Instant::now();
         let late = start + COPY_WINDOW + Duration::from_millis(1);
-        let mut watch = Watch::new(4, start);
+        let mut watch = Watch::new(Some(4), start);
         assert_eq!(watch.check(4), Err(Stale::Unchanged));
         assert!(watch.observe(5, start));
         assert!(watch.observe(6, start + COPY_WINDOW));
@@ -125,11 +124,15 @@ mod tests {
         assert_eq!(watch.check(6), Ok(()));
         assert_eq!(watch.check(7), Err(Stale::ChangedAgain));
         // A change that comes too late is not the program's copy.
-        let mut watch = Watch::new(4, start);
+        let mut watch = Watch::new(Some(4), start);
         watch.observe(5, late);
         assert_eq!(watch.check(5), Err(Stale::ChangedAgain));
-        watch.expect_again(5, late);
+        watch.expect_again(late);
         watch.observe(6, late);
         assert_eq!(watch.check(6), Ok(()));
+        // The count at the press is not known.
+        let mut watch = Watch::new(None, start);
+        watch.observe(5, start);
+        assert_eq!(watch.check(5), Err(Stale::Unchanged));
     }
 }

@@ -44,6 +44,10 @@ const HEALTH_PERIOD: Duration = Duration::from_secs(5);
 
 const LEFT_SHIFT_CODE: u16 = 56;
 const COPY_CODE: u16 = 8;
+/// C: with Control it ends the command line.
+const INTERRUPT_CODE: u16 = 8;
+/// Enter, and Enter of the keypad.
+const ENTER_CODES: [u16; 2] = [36, 76];
 const BACKSPACE_CODE: u16 = 51;
 /// Highest key code of the keys that type characters (the layout tables end there).
 const LAST_CHARACTER_CODE: u16 = 94;
@@ -806,11 +810,32 @@ fn translate(
     })
 }
 
+/// Enter with no modifier, or Ctrl+C alone. Shift+Enter and the like break a line inside the
+/// input, and a repeated key is not counted.
+fn starts_new_line(key: &UserKey) -> bool {
+    let held = |flag| has(key, flag);
+    if held(CGEventFlags::MaskCommand)
+        || held(CGEventFlags::MaskAlternate)
+        || held(CGEventFlags::MaskShift)
+        || key.autorepeat != 0
+    {
+        return false;
+    }
+    if held(CGEventFlags::MaskControl) {
+        key.code == INTERRUPT_CODE
+    } else {
+        ENTER_CODES.contains(&key.code)
+    }
+}
+
 /// The layout table decides what a key types, and the string of the event must agree with
 /// it. A key re-posted by us is the exception: its string may ignore the modifiers.
 fn classify(key: &UserKey, text: &[u16], expected: Option<char>, replayed: bool) -> KeyClass {
     if CURSOR_CODES.contains(&key.code) {
         return KeyClass::Unseen;
+    }
+    if starts_new_line(key) {
+        return KeyClass::NewLine;
     }
     if is_shortcut(key) {
         if has(key, CGEventFlags::MaskCommand) && SWITCH_CODES.contains(&key.code) {
@@ -1076,8 +1101,19 @@ mod tests {
         assert_eq!(class(8, CGEventFlags::MaskCommand, "c"), KeyClass::Copy);
         assert_eq!(
             class(8, CGEventFlags::MaskControl, "\u{3}"),
-            KeyClass::Reset
+            KeyClass::NewLine
         );
+        for code in ENTER_CODES {
+            assert_eq!(class(code, none, "\r"), KeyClass::NewLine);
+            for flags in [
+                CGEventFlags::MaskShift,
+                CGEventFlags::MaskAlternate,
+                CGEventFlags::MaskControl,
+                CGEventFlags::MaskCommand,
+            ] {
+                assert_eq!(class(code, flags, "\r"), KeyClass::Reset, "{flags:?}");
+            }
+        }
         for code in SWITCH_CODES {
             assert_eq!(class(code, CGEventFlags::MaskCommand, ""), KeyClass::Switch);
         }
@@ -1092,11 +1128,7 @@ mod tests {
             let moved = class(code, CGEventFlags::MaskControl, "\u{1}");
             assert_eq!(moved, KeyClass::Unseen);
         }
-        assert_eq!(
-            class(8, CGEventFlags::MaskControl, "\u{3}"),
-            KeyClass::Reset
-        );
-        for (code, text) in [(36, "\r"), (48, "\t"), (53, "\u{1b}")] {
+        for (code, text) in [(48, "\t"), (53, "\u{1b}")] {
             assert_eq!(class(code, none, text), KeyClass::Reset, "code {code}");
         }
         for code in CURSOR_CODES {

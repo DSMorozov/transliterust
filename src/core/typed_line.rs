@@ -9,12 +9,8 @@ use crate::core::types::{
     AppKind, EditState, InputEvent, KeyClass, KeyStroke, LineSnapshot, SPACE_CODE,
 };
 
-/// Arrows, Home, End and the like; with Control: A, B, E, F, H, N, P.
-const MOVING_CODES: [u16; 16] = [
-    115, 116, 117, 119, 121, 123, 124, 125, 126, 0, 11, 14, 3, 4, 45, 35,
-];
-/// Enter, Enter of the keypad, and C (Ctrl+C): a new command line starts.
-const NEW_LINE_CODES: [u16; 3] = [36, 76, 8];
+/// The key that in Claude Code turns the Enter after it into a line break.
+const BACKSLASH_CODE: u16 = 42;
 
 /// Most keys remembered; the oldest are dropped first.
 pub const CAPACITY: usize = 256;
@@ -29,8 +25,8 @@ pub struct TypedLine {
     mid_word: bool,
     /// See `LineSnapshot::cursor_unsure`.
     cursor_unsure: bool,
-    /// See `LineSnapshot::moved_by_keys`; kept until a new command line starts.
-    moved_by_keys: bool,
+    /// See `LineSnapshot::known_from_start`.
+    known_from_start: bool,
 }
 
 impl TypedLine {
@@ -57,21 +53,22 @@ impl TypedLine {
                 }
                 KeyClass::Backspace => self.backspace(),
                 KeyClass::Copy if app == AppKind::Terminal => {}
-                KeyClass::Reset | KeyClass::Switch | KeyClass::Copy => {
-                    if class == KeyClass::Reset && NEW_LINE_CODES.contains(&stroke.code) {
-                        self.moved_by_keys = false;
-                    }
+                KeyClass::Reset | KeyClass::Switch | KeyClass::Copy => self.restart(),
+                KeyClass::NewLine => {
+                    let continued = self
+                        .keys
+                        .last()
+                        .is_some_and(|key| key.code == BACKSLASH_CODE);
                     self.restart();
+                    self.known_from_start = !continued;
                 }
-                KeyClass::Unseen => {
-                    self.moved_by_keys |=
-                        app == AppKind::Terminal && MOVING_CODES.contains(&stroke.code);
-                    self.lose();
-                }
+                KeyClass::Unseen => self.lose(),
             },
             // A terminal click usually leaves the cursor in place: the keys are kept to
             // locate a selection, but they are no longer part of the last word.
             InputEvent::MouseDown { .. } if app == AppKind::Terminal => {
+                // With nothing remembered the click may go into text that was never seen.
+                self.known_from_start &= !self.keys.is_empty();
                 self.boundary = self.keys.len();
                 self.state = EditState::Suspect;
             }
@@ -91,7 +88,7 @@ impl TypedLine {
             keys: self.keys.clone(),
             boundary: self.boundary,
             cursor_unsure: self.cursor_unsure,
-            moved_by_keys: self.moved_by_keys,
+            known_from_start: self.known_from_start,
         }
     }
 
@@ -153,11 +150,13 @@ impl TypedLine {
         self.keys.clear();
         self.boundary = 0;
         self.cursor_unsure = false;
+        self.known_from_start = false;
         self.state = EditState::Unknown;
     }
 
     fn trim(&mut self) {
         let excess = self.keys.len().saturating_sub(CAPACITY);
+        self.known_from_start &= excess == 0;
         self.keys.drain(..excess);
         self.boundary = self.boundary.saturating_sub(excess);
     }

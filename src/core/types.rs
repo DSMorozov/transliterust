@@ -43,6 +43,8 @@ pub enum KeyClass {
     Backspace,
     /// Enter, Tab, Esc, any Cmd or Ctrl combination, Option+Backspace: the line is over.
     Reset,
+    /// A plain Enter or Ctrl+C: like `Reset`, and a new command line starts.
+    NewLine,
     /// What the key did on screen is unknown and the word may go on: cursor keys, dead keys,
     /// key repeat, Fn combinations, text that is not what the key gives in the layout.
     /// Nothing is remembered again until a Space, a click or another reset.
@@ -112,8 +114,9 @@ pub struct LineSnapshot {
     pub boundary: usize,
     /// Terminals only: keys were typed after a click and may not be in the order of `keys`.
     pub cursor_unsure: bool,
-    /// Terminals only: cursor keys were used, so the typed text may not end the line.
-    pub moved_by_keys: bool,
+    /// Everything on the current input line was typed since a plain Enter or Ctrl+C, so
+    /// `keys` is the whole line and reaches its end. Trusted in terminals only.
+    pub known_from_start: bool,
 }
 
 /// Answer to "is there a selection?".

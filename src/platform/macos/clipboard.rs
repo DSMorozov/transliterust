@@ -157,11 +157,6 @@ impl MacClipboard {
     }
 }
 
-/// Change count of the general clipboard; the content is not read.
-pub fn change_count() -> isize {
-    autoreleasepool(|_| NSPasteboard::generalPasteboard().changeCount())
-}
-
 impl Clipboard for MacClipboard {
     fn change_count(&self) -> isize {
         autoreleasepool(|_| self.pasteboard().changeCount())

@@ -57,6 +57,8 @@ const FOLLOW_STEP: Duration = Duration::from_millis(10);
 /// Text read after a terminal selection; more than the longest typed line.
 const TERMINAL_SCREEN_UNITS: usize = 600;
 const ESCAPE_CODE: u16 = 53;
+/// Shortest text taken from the clipboard as a selection.
+const MIN_DRAGGED_CHARS: usize = 2;
 /// Time the focused application gets to follow the switch before held keys are re-posted.
 const SETTLE: Duration = Duration::from_millis(50);
 
@@ -89,6 +91,10 @@ pub struct Line {
     memory: FieldMemory<Remembered>,
     /// The mouse was dragged in a terminal after the last typed key.
     drag: Option<drag::Watch>,
+    /// Numbers the button presses in terminals, and the clipboard's change count at the last
+    /// one, taken by the worker.
+    presses: u64,
+    count_at_press: Option<isize>,
 }
 
 /// What is kept for a field that was left.
@@ -133,6 +139,7 @@ impl Line {
                 | InputEvent::Interrupted
         ) {
             self.drag = None;
+            self.count_at_press = None;
         }
         // Everything but the Shift of the trigger itself.
         if !matches!(event, InputEvent::LeftShift { .. }) {
@@ -264,6 +271,8 @@ pub enum Job {
     Identify(u64),
     /// The text of the focused field was edited: what is kept for it no longer holds.
     Forget,
+    /// A button went down in a terminal: take the clipboard's change count for this press.
+    Press(u64),
     /// The mouse was dragged in a terminal: watch for the copy of the program.
     Watch,
     /// The application quits: put the clipboard back and say so.
@@ -340,10 +349,6 @@ pub struct Engine<L> {
     shared: Arc<Shared>,
     jobs: Sender<Job>,
     double_tap: DoubleTap,
-    /// Change count of the clipboard when a button last went down in a terminal.
-    count_at_down: isize,
-    /// Reads the change count of the clipboard. Must not wait.
-    pub clipboard_count: Box<dyn Fn() -> isize + Send>,
     /// Asks the main thread to close the settings panel. Must not wait.
     pub close_panel: Box<dyn Fn() + Send>,
 }
@@ -361,8 +366,6 @@ impl<L: LayoutProvider> Engine<L> {
             shared,
             jobs,
             double_tap: DoubleTap::default(),
-            count_at_down: 0,
-            clipboard_count: Box::new(|| 0),
             close_panel: Box::new(|| {}),
         }
     }
@@ -408,7 +411,7 @@ impl<L: LayoutProvider> Engine<L> {
         {
             line.acts += 1;
             if let Some(watch) = line.drag.as_mut() {
-                watch.expect_again((self.clipboard_count)(), Instant::now());
+                watch.expect_again(Instant::now());
                 let _ = self.jobs.send(Job::Watch);
             }
         } else {
@@ -416,9 +419,14 @@ impl<L: LayoutProvider> Engine<L> {
         }
         if active && front.kind == AppKind::Terminal {
             match event {
-                InputEvent::MouseDown { .. } => self.count_at_down = (self.clipboard_count)(),
+                // The clipboard is never asked here: the taps must not wait for it.
+                InputEvent::MouseDown { .. } => {
+                    line.presses += 1;
+                    let _ = self.jobs.send(Job::Press(line.presses));
+                }
                 InputEvent::Dragged { .. } => {
-                    line.drag = Some(drag::Watch::new(self.count_at_down, Instant::now()));
+                    let before = line.count_at_press.take();
+                    line.drag = Some(drag::Watch::new(before, Instant::now()));
                     let _ = self.jobs.send(Job::Watch);
                 }
                 _ => {}
@@ -518,7 +526,9 @@ impl<L: LayoutProvider> Engine<L> {
         let job = match class {
             KeyClass::Character if line.typed.starts_word() => Job::Identify(line.serial),
             // An edit, or erasing what was typed before the field was left.
-            KeyClass::Reset | KeyClass::Unseen | KeyClass::Copy if !line.memory.is_empty() => {
+            KeyClass::Reset | KeyClass::NewLine | KeyClass::Unseen | KeyClass::Copy
+                if !line.memory.is_empty() =>
+            {
                 Job::Forget
             }
             KeyClass::Backspace if line.typed.is_empty() && !line.memory.is_empty() => Job::Forget,
@@ -593,7 +603,9 @@ fn in_order(jobs: impl Iterator<Item = Job>) -> VecDeque<Job> {
     let (mut forget, mut identify) = (false, None);
     for job in jobs {
         match job {
-            Job::Operation(_) | Job::Settle(_) | Job::Watch => ordered.push_back(job),
+            Job::Operation(_) | Job::Settle(_) | Job::Press(_) | Job::Watch => {
+                ordered.push_back(job);
+            }
             Job::Identify(_) => identify = Some(job),
             Job::Forget => forget = true,
         }
@@ -691,6 +703,15 @@ where
         })
     }
 
+    fn note_press(&self, press: u64) {
+        let count = self.clipboard.change_count();
+        let mut line = self.shared.line();
+        // A late answer, after the button went up, is of no use: the watch is made already.
+        if line.presses == press && line.drag.is_none() {
+            line.count_at_press = Some(count);
+        }
+    }
+
     /// Notes the count of the clipboard after a drag; true while a copy is expected.
     fn watch_drag(&self) -> bool {
         if self.shared.line().drag.is_none() {
@@ -740,6 +761,7 @@ where
             Job::Operation(job) => self.operate(&job),
             Job::Identify(serial) => self.identify(serial),
             Job::Forget => self.forget_field(),
+            Job::Press(press) => self.note_press(press),
             // The follow-up does the watching.
             Job::Watch => {}
             Job::Settle(done) => {
@@ -892,8 +914,9 @@ where
             // After a double click, or a click and a drag, the cursor may be anywhere in the
             // line; where the program owns the selection it is never known.
             let to_end = from_drag || (rule.clicks_move_cursor && job.details.get().clicks > 1);
-            if to_end && job.line.moved_by_keys {
-                return self.refuse(job, Rule::CursorKeys);
+            // Ctrl+E and Backspaces erase the right text only if the keys are the whole line.
+            if to_end && !job.line.known_from_start {
+                return self.refuse(job, Rule::LineNotKnown);
             }
             let tail =
                 planner::terminal_tail(&job.line, &selected, &converted.text, &job.pair, rule);
@@ -912,14 +935,25 @@ where
                 };
                 return self.refuse(job, why);
             };
-            if rule.screen_checked && !from_drag {
+            // Terminal.app is always checked by the screen; a selection that Ghostty reports
+            // itself wherever the screen can be read, and always before Ctrl+E.
+            if rule.screen_checked || !from_drag {
+                let required = rule.screen_checked || to_end;
                 let at = self
                     .screen
                     .around_cursor(TERMINAL_SCREEN_UNITS, SCREEN_LIMIT);
-                if !at.selected {
+                let readable = at.selected && at.after.is_some();
+                if required && !at.selected {
                     return self.refuse(job, Rule::NoRange);
                 }
-                if !planner::ends_the_screen(&old, &selected, at.after.as_deref()) {
+                // A full read may have cut off what follows.
+                let cut = at
+                    .after
+                    .as_ref()
+                    .is_some_and(|after| after.encode_utf16().count() >= TERMINAL_SCREEN_UNITS);
+                if (required || readable)
+                    && (cut || !planner::ends_the_screen(&old, &selected, at.after.as_deref()))
+                {
                     return self.refuse(job, Rule::AfterDiffers);
                 }
             }
@@ -984,6 +1018,15 @@ where
                         Probe::Unavailable
                     }
                 };
+            }
+            // Two clicks after typing may have selected a word that only the program knows.
+            Probe::Empty | Probe::Unavailable | Probe::NotAsked
+                if job.app == AppKind::Terminal
+                    && job.details.get().clicks > 1
+                    && !job.line.keys.is_empty() =>
+            {
+                job.left(Rule::DoubleClick);
+                return Probe::Unavailable;
             }
             // In the VS Code family only the copy tells where the selection is.
             Probe::Text(text) if !vscode => {
@@ -1078,6 +1121,10 @@ where
         if text.contains(['\n', '\r', '\u{2028}', '\u{2029}']) {
             return Err(Rule::SeveralLines);
         }
+        // A single letter is too likely to stand somewhere else on the screen.
+        if text.chars().count() < MIN_DRAGGED_CHARS {
+            return Err(Rule::TooShort);
+        }
         let matches = planner::occurrences(&job.line, &text, &job.pair);
         job.note(|d| d.matches = matches);
         match matches {
@@ -1106,6 +1153,9 @@ where
         };
         let code_editor = app_kind::is_code_editor(&job.app_id);
         let Some(erase) = planner::turn_back(&last.new, job.app, code_editor, &at) else {
+            if job.app == AppKind::Terminal {
+                return self.refuse(job, Rule::TurnBackUnverified);
+            }
             return job.left(Rule::TurnBackUnverified);
         };
         self.swap_back(job, last, erase, to);
@@ -1567,12 +1617,8 @@ mod tests {
                 ..Shared::default()
             });
             let (sender, jobs) = mpsc::channel();
-            let count = Arc::<AtomicIsize>::default();
-            let mut engine = Engine::new(layouts.clone(), secure, shared.clone(), sender);
-            let seen = count.clone();
-            engine.clipboard_count = Box::new(move || seen.load(Ordering::Acquire));
             Self {
-                engine,
+                engine: Engine::new(layouts.clone(), secure, shared.clone(), sender),
                 worker: Worker {
                     layouts,
                     injector: Typist {
@@ -1596,7 +1642,7 @@ mod tests {
                         slow: Mutex::default(),
                         waiting: AtomicBool::new(false),
                         acted: AtomicBool::new(false),
-                        count,
+                        count: Arc::default(),
                         text: Mutex::new(Copied {
                             probe: Probe::Empty,
                             from_empty_selection: None,
@@ -2046,6 +2092,7 @@ mod tests {
         // Not in the typed line.
         let mut rig = Rig::new();
         front(&rig, GHOSTTY);
+        enter(&mut rig);
         rig.typed(&[5]);
         click(&mut rig);
         selected(&rig, "hh");
@@ -2053,6 +2100,7 @@ mod tests {
         // Two clicks: the cursor may have moved, so it is sent to the end of the line first.
         click(&mut rig);
         selected(&rig, "g");
+        screen_after(&rig, "");
         assert_eq!(
             run_selection(&mut rig),
             ["LineEnd", "type 1 п", "select 2", "release"]
@@ -2410,6 +2458,7 @@ mod tests {
                 Job::Identify(serial) => format!("identify {serial}"),
                 Job::Operation(_) => "operation".into(),
                 Job::Settle(_) => "settle".into(),
+                Job::Press(_) => "press".into(),
                 Job::Watch => "watch".into(),
             })
             .collect();
@@ -2791,8 +2840,17 @@ mod tests {
         assert_eq!(record(&rig).1[3], "operation_failed");
     }
 
+    /// The jobs that do not start an operation.
+    fn serve(rig: &mut Rig) {
+        while let Ok(job) = rig.jobs.try_recv() {
+            rig.worker.perform(job);
+        }
+    }
+
     fn dragged(rig: &mut Rig) {
         click(rig);
+        // The worker takes the count while the button is down.
+        serve(rig);
         rig.engine.handle(&InputEvent::Dragged { t_ns: 0 }, false);
     }
 
@@ -2810,10 +2868,15 @@ mod tests {
         };
     }
 
-    /// Seven keys, "gh hbgh", typed in `id`.
+    fn enter(rig: &mut Rig) {
+        key_event(rig, 36, KeyClass::NewLine);
+    }
+
+    /// Seven keys, "gh hbgh", typed in `id` on a new command line.
     fn prompt(id: &str) -> Rig {
         let mut rig = Rig::new();
         front(&rig, id);
+        enter(&mut rig);
         rig.typed(&[5, 4, SPACE, 4, 11, 5, 4]);
         rig
     }
@@ -2838,33 +2901,24 @@ mod tests {
 
     #[test]
     fn a_selection_the_program_copied_is_replaced_from_the_end_and_turned_back() {
-        // Ghostty, and Terminal.app where its own selection is not reported.
-        for id in [GHOSTTY, TERMINAL] {
-            let mut rig = prompt(id);
-            dragged(&mut rig);
-            program_copies(&rig, "hb", None);
-            assert_eq!(
-                run_selection(&mut rig),
-                ["LineEnd", "type 4 риgh", "select 2", "release"]
-            );
-            let (record, names) = record(&rig);
-            assert_eq!(
-                names,
-                ["drag_clipboard", "clipboard_after_drag", "converted", "-"]
-            );
-            assert_eq!(
-                (
-                    record.details.typed,
-                    record.details.selected,
-                    record.details.matches
-                ),
-                (7, 2, 1)
-            );
-            assert_eq!(
-                run_selection(&mut rig),
-                ["type 4 hbgh", "select 1", "release"]
-            );
-        }
+        let mut rig = prompt(GHOSTTY);
+        dragged(&mut rig);
+        program_copies(&rig, "hb", None);
+        assert_eq!(
+            run_selection(&mut rig),
+            ["LineEnd", "type 4 риgh", "select 2", "release"]
+        );
+        let (record, names) = record(&rig);
+        assert_eq!(
+            names,
+            ["drag_clipboard", "clipboard_after_drag", "converted", "-"]
+        );
+        let d = record.details;
+        assert_eq!((d.typed, d.selected, d.matches), (7, 2, 1));
+        assert_eq!(
+            run_selection(&mut rig),
+            ["type 4 hbgh", "select 1", "release"]
+        );
     }
 
     #[test]
@@ -2964,24 +3018,94 @@ mod tests {
                 click(&mut rig);
             }
             selected(&rig, "hb");
+            if clicks == 2 {
+                screen_after(&rig, "gh");
+            }
             let done = run_selection(&mut rig);
             assert_eq!(done.len(), expected.len(), "{done:?}");
             assert_eq!(done[0] == "LineEnd", clicks == 2);
         }
     }
 
+    /// The sound, nothing typed, and this rule in the log.
+    fn sound(rig: &mut Rig, rule: &str) {
+        assert_eq!(run_selection(rig), ["beep", "release"], "{rule}");
+        assert_eq!(record(rig).1[2..], ["refused", rule]);
+    }
+
+    const UNKNOWN: &str = "terminal_line_not_typed_from_its_start";
+
     #[test]
-    fn an_unsure_line_is_not_erased_from_its_end() {
-        // Cursor keys before the typing: the text may stand in the middle of the line.
+    fn a_line_not_typed_from_its_start_is_never_erased_from_its_end() {
+        fn option_b(rig: &mut Rig) {
+            let stroke = KeyStroke {
+                code: 11,
+                mods: Mods {
+                    option: true,
+                    ..Mods::default()
+                },
+                layout: EN,
+            };
+            let event = InputEvent::Key {
+                stroke,
+                class: KeyClass::Character,
+                t_ns: 0,
+            };
+            rig.engine.handle(&event, false);
+        }
+        type Happens = fn(&mut Rig);
+        let cases: [(&str, Happens); 9] = [
+            ("back to a draft and click into it", |rig| {
+                rig.engine.handle(&InputEvent::FocusChanged, false);
+                click(rig);
+            }),
+            ("Option+click", |rig| {
+                rig.engine.handle(&InputEvent::Interrupted, false);
+            }),
+            ("arrow, then Shift+Enter", |rig| {
+                key_event(rig, 123, KeyClass::Unseen);
+                key_event(rig, 36, KeyClass::Reset);
+            }),
+            ("Shift+Enter", |rig| key_event(rig, 36, KeyClass::Reset)),
+            ("Esc, then B", |rig| {
+                key_event(rig, 53, KeyClass::Reset);
+                rig.typed(&[11]);
+            }),
+            ("Option+B", option_b),
+            ("paste", |rig| key_event(rig, 9, KeyClass::Unseen)),
+            ("a backslash, then Enter", |rig| {
+                rig.typed(&[42]);
+                enter(rig);
+            }),
+            ("a click into the empty line", |rig| {
+                enter(rig);
+                click(rig);
+            }),
+        ];
+        for (name, happens) in cases {
+            // Dragged, the program owns the selection.
+            let mut rig = prompt(GHOSTTY);
+            happens(&mut rig);
+            rig.typed(&[SPACE, 4, 11]);
+            dragged(&mut rig);
+            program_copies(&rig, "hb", None);
+            assert_eq!(run_selection(&mut rig), ["beep", "release"], "{name}");
+            assert_eq!(record(&rig).1[3], UNKNOWN, "{name}");
+            // Double clicked, the terminal reports the selection.
+            let mut rig = prompt(GHOSTTY);
+            happens(&mut rig);
+            rig.typed(&[SPACE, 4, 11]);
+            click(&mut rig);
+            click(&mut rig);
+            selected(&rig, "hb");
+            screen_after(&rig, "");
+            assert_eq!(run_selection(&mut rig), ["beep", "release"], "{name}");
+            assert_eq!(record(&rig).1[3], UNKNOWN, "{name}");
+        }
+        // A plain Enter makes the line known again.
         let mut rig = prompt(GHOSTTY);
         key_event(&mut rig, 123, KeyClass::Unseen);
-        rig.typed(&[SPACE, 4, 11]);
-        dragged(&mut rig);
-        program_copies(&rig, "hb", None);
-        assert_eq!(run_selection(&mut rig), ["beep", "release"]);
-        assert_eq!(record(&rig).1[3], "terminal_cursor_moved_by_keys");
-        // Enter starts a new command line.
-        key_event(&mut rig, 36, KeyClass::Reset);
+        enter(&mut rig);
         rig.typed(&[4, 11]);
         dragged(&mut rig);
         program_copies(&rig, "hb", None);
@@ -2989,13 +3113,96 @@ mod tests {
             run_selection(&mut rig),
             ["LineEnd", "type 2 ри", "select 2", "release"]
         );
+        // Longer than what is remembered.
+        let mut rig = prompt(GHOSTTY);
+        rig.typed(&[5; 300]);
+        rig.typed(&[SPACE, 4, 11]);
+        dragged(&mut rig);
+        program_copies(&rig, "hb", None);
+        sound(&mut rig, UNKNOWN);
         // Typed after a click: the keys may be out of order.
-        let mut rig = prompt(TERMINAL);
+        let mut rig = prompt(GHOSTTY);
         click(&mut rig);
         rig.typed(&[5]);
         dragged(&mut rig);
         program_copies(&rig, "hb", None);
-        assert_eq!(run_selection(&mut rig), ["beep", "release"]);
-        assert_eq!(record(&rig).1[3], "terminal_clicks_before_the_drag");
+        sound(&mut rig, "terminal_clicks_before_the_drag");
+    }
+
+    #[test]
+    fn the_screen_is_checked_where_the_terminal_reports_the_selection() {
+        // Terminal.app cannot say where a selection of the program stands.
+        let mut rig = prompt(TERMINAL);
+        dragged(&mut rig);
+        program_copies(&rig, "hb", None);
+        sound(&mut rig, "terminal_no_selected_range");
+        // Ghostty: other text follows, after a plain drag and after a double click.
+        for clicks in [1, 2] {
+            let mut rig = prompt(GHOSTTY);
+            for _ in 0..clicks {
+                click(&mut rig);
+            }
+            selected(&rig, "hb");
+            screen_after(&rig, "gh please");
+            sound(&mut rig, "terminal_text_after_selection_differs");
+        }
+        // Before Ctrl+E the screen must be readable.
+        let mut rig = prompt(GHOSTTY);
+        click(&mut rig);
+        click(&mut rig);
+        selected(&rig, "hb");
+        sound(&mut rig, "terminal_no_selected_range");
+        // A read that is full may have cut off what follows.
+        for id in [GHOSTTY, TERMINAL] {
+            let mut rig = prompt(id);
+            click(&mut rig);
+            selected(&rig, "hb");
+            screen_after(&rig, &format!("gh{}", " ".repeat(600)));
+            sound(&mut rig, "terminal_text_after_selection_differs");
+        }
+    }
+
+    #[test]
+    fn short_texts_double_clicks_and_blank_starts_give_the_sound() {
+        let mut rig = prompt(GHOSTTY);
+        dragged(&mut rig);
+        program_copies(&rig, "b", None);
+        sound(&mut rig, "drag_selection_too_short");
+        // A double click where the program owns the selection.
+        let mut rig = prompt(GHOSTTY);
+        click(&mut rig);
+        click(&mut rig);
+        sound(&mut rig, "terminal_double_click_selection_not_readable");
+        // Turning back text that begins with a blank.
+        let mut rig = prompt(GHOSTTY);
+        dragged(&mut rig);
+        program_copies(&rig, " hb", None);
+        assert_eq!(run_selection(&mut rig)[0], "LineEnd");
+        record(&rig);
+        sound(&mut rig, "turn_back_not_verified");
+    }
+
+    #[test]
+    fn late_or_interrupted_presses_change_nothing() {
+        // The application in front changes while the button is down.
+        let mut rig = prompt(GHOSTTY);
+        click(&mut rig);
+        serve(&mut rig);
+        rig.engine.handle(&InputEvent::FocusChanged, false);
+        rig.engine.handle(&InputEvent::Dragged { t_ns: 0 }, false);
+        program_copies(&rig, "hb", None);
+        assert_eq!(run_selection(&mut rig), ["release"]);
+        // The worker takes the count only after the button went up.
+        let mut rig = prompt(GHOSTTY);
+        click(&mut rig);
+        rig.engine.handle(&InputEvent::Dragged { t_ns: 0 }, false);
+        program_copies(&rig, "hb", None);
+        sound(&mut rig, "drag_clipboard_not_changed");
+        // The worker is busy for the whole time the copy is watched for.
+        let mut rig = prompt(GHOSTTY);
+        dragged(&mut rig);
+        program_copies(&rig, "hb", None);
+        thread::sleep(drag::COPY_WINDOW + Duration::from_millis(20));
+        sound(&mut rig, "drag_clipboard_changed_again");
     }
 }
