@@ -4,7 +4,7 @@
 //! found and only the sound is given. Measured in Ghostty (artifacts/36): the first row of the
 //! field is the prompt sign, a no-break space and the text; further rows (wrapped by Claude
 //! Code itself, or a second line, which look the same) start with two spaces; a rule line
-//! follows. Blanks at the end of a row are not in the text, and neither is the cursor.
+//! follows, and one stands above the first row. Blanks at the end of a row are not in the text, and neither is the cursor.
 
 /// U+276F and a no-break space: the start of the input field. Choices in a question have an
 /// ordinary space after the sign.
@@ -19,6 +19,11 @@ const INDENT: &str = "  ";
 pub fn input_field(screen: &str) -> Option<Vec<String>> {
     let rows: Vec<&str> = screen.lines().collect();
     let prompt = rows.iter().rposition(|row| row.starts_with(PROMPT))?;
+    // In a mode with another sign ("!", "#") the last prompt sign is that of an earlier
+    // message, which has no rule line directly above it.
+    if !is_rule(rows.get(prompt.checked_sub(1)?)?) {
+        return None;
+    }
     let below = &rows[prompt + 1..];
     let end = below.iter().position(|row| is_rule(row))?;
     let mut field = vec![rows[prompt].strip_prefix(PROMPT)?.to_string()];
@@ -79,6 +84,8 @@ mod tests {
         for text in [
             "\u{276f} 1. Yes\n  2. No\n──────────────",
             "~/dev \u{276f} ls\n──────────────",
+            // "!" mode: the last prompt sign is that of an earlier message.
+            "\u{276f}\u{a0}earlier\n──────────────\n! ls\n──────────────",
             "\u{276f}\u{a0}ghbdtn\n  more",
             "\u{276f}\u{a0}ghbdtn\nother output\n──────────────",
             "",
