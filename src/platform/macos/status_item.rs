@@ -19,6 +19,7 @@ use objc2_foundation::{
     ns_string,
 };
 
+use super::icon;
 use super::settings_panel::{PanelModel, SettingsPanel};
 use crate::core::types::Access;
 use crate::platform::{AppControl, SettingsStore};
@@ -42,10 +43,11 @@ impl IconState {
         }
     }
 
-    fn symbol(self) -> &'static str {
+    /// The system symbol shown instead of the application's own icon.
+    fn symbol(self) -> Option<&'static str> {
         match self {
-            Self::Normal | Self::Off => "keyboard",
-            Self::Warning => "exclamationmark.triangle",
+            Self::Normal | Self::Off => None,
+            Self::Warning => Some("exclamationmark.triangle"),
         }
     }
 
@@ -63,13 +65,18 @@ fn show_icon(item: &NSStatusItem, state: IconState, mtm: MainThreadMarker) {
         return;
     };
     let description = NSString::from_str(state.description());
-    match NSImage::imageWithSystemSymbolName_accessibilityDescription(
-        &NSString::from_str(state.symbol()),
-        Some(&description),
-    ) {
+    let image = match state.symbol() {
+        Some(symbol) => NSImage::imageWithSystemSymbolName_accessibilityDescription(
+            &NSString::from_str(symbol),
+            Some(&description),
+        ),
+        None => Some(icon::key_caps(state.description())),
+    };
+    match image {
         Some(image) => {
             image.setTemplate(true);
             button.setImage(Some(&image));
+            button.setTitle(ns_string!(""));
         }
         None => button.setTitle(ns_string!("T")),
     }

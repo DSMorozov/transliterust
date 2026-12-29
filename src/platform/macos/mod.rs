@@ -6,6 +6,7 @@ pub mod clipboard;
 pub mod event_tap;
 pub mod ffi;
 pub mod focus;
+pub mod icon;
 pub mod inject;
 pub mod layouts;
 pub mod permissions;
