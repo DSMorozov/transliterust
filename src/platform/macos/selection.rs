@@ -8,7 +8,7 @@ use std::ptr::NonNull;
 use std::time::{Duration, Instant};
 
 use objc2_application_services::{AXError, AXUIElement, AXValue, AXValueType};
-use objc2_core_foundation::{CFHash, CFNumber, CFRange, CFRetained, CFString, CFType};
+use objc2_core_foundation::{CFArray, CFHash, CFNumber, CFRange, CFRetained, CFString, CFType};
 
 use crate::core::types::{AtCursor, FieldId, Probe};
 use crate::platform::{ScreenReader, SelectionReader};
@@ -50,6 +50,17 @@ impl SelectionReader for AxSelection {
         }
     }
 
+    fn text_area(&self, limit: Duration) -> Option<FieldId> {
+        let focused = focused_element(limit)?;
+        let role = attribute(&focused, "AXRole").ok()?;
+        let role = role.downcast::<CFString>().ok()?.to_string();
+        let classes = dom_classes(&focused);
+        let editable = settable(&focused, "AXSelectedText") || settable(&focused, "AXValue");
+        (editable && is_text_area_outside_terminal(&role, classes.as_deref()))
+            .then(|| identify(&focused))
+            .flatten()
+    }
+
     fn editable(&self, limit: Duration) -> Option<bool> {
         let focused = focused_element(limit)?;
         if settable(&focused, "AXSelectedText") || settable(&focused, "AXValue") {
@@ -85,25 +96,55 @@ impl ScreenReader for AxSelection {
 
     fn field(&self, limit: Duration) -> Option<FieldId> {
         let focused = focused_element(limit)?;
-        let mut pid = 0;
-        // SAFETY: `pid` is a valid place for the result.
-        let error = unsafe { focused.pid(NonNull::from(&mut pid)) };
-        if error != AXError::Success {
-            return None;
-        }
-        let window =
-            attribute(&focused, "AXWindow").map_or(0, |window| CFHash(Some(&window)) as u64);
-        Some(FieldId {
-            pid,
-            window,
-            element: CFHash(Some(&focused)) as u64,
-        })
+        identify(&focused)
     }
 }
 
 fn tail_of(text: &str, chars: usize) -> String {
     let skip = text.chars().count().saturating_sub(chars);
     text.chars().skip(skip).collect()
+}
+
+fn identify(focused: &AXUIElement) -> Option<FieldId> {
+    let mut pid = 0;
+    // SAFETY: `pid` is a valid place for the result.
+    let error = unsafe { focused.pid(NonNull::from(&mut pid)) };
+    if error != AXError::Success {
+        return None;
+    }
+    let window = attribute(focused, "AXWindow").map_or(0, |window| CFHash(Some(&window)) as u64);
+    Some(FieldId {
+        pid,
+        window,
+        element: CFHash(Some(focused)) as u64,
+    })
+}
+
+/// The classes of the web element; `None` if they cannot all be read.
+fn dom_classes(element: &AXUIElement) -> Option<Vec<String>> {
+    let value = attribute(element, "AXDOMClassList").ok()?;
+    let list = value.downcast::<CFArray>().ok()?;
+    (0..list.count())
+        .map(|index| {
+            // SAFETY: the index is inside the array.
+            let item = unsafe { list.value_at_index(index) };
+            let item = NonNull::new(item.cast_mut())?.cast::<CFType>();
+            // SAFETY: the items of an attribute value are objects that the array keeps
+            // alive while it is borrowed here.
+            let item = unsafe { item.as_ref() };
+            Some(item.downcast_ref::<CFString>()?.to_string())
+        })
+        .collect()
+}
+
+/// The integrated terminal of VS Code takes its keys in an element with such a class
+/// (measured: artifacts/47-vscode-panel-measurement.md). A list without any class proves
+/// nothing.
+fn is_text_area_outside_terminal(role: &str, classes: Option<&[String]>) -> bool {
+    role == "AXTextArea"
+        && classes.is_some_and(|classes| {
+            !classes.is_empty() && !classes.iter().any(|class| class.starts_with("xterm"))
+        })
 }
 
 /// A request that took the whole limit was cut off (less a margin for the rounding of the
@@ -263,6 +304,25 @@ mod tests {
         assert!(timed_out(ms(100), ms(100)));
         assert!(timed_out(ms(96), ms(100)));
         assert!(!timed_out(ms(30), ms(100)));
+    }
+
+    #[test]
+    fn only_a_text_area_with_known_classes_is_not_the_terminal() {
+        let classes = |names: &[&str]| names.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let panel = classes(&["messageInput_cKsPxg", "draft_oOQodA"]);
+        let terminal = classes(&["xterm-helper-textarea"]);
+        assert!(is_text_area_outside_terminal("AXTextArea", Some(&panel)));
+        assert!(!is_text_area_outside_terminal("AXTextField", Some(&panel)));
+        assert!(!is_text_area_outside_terminal(
+            "AXTextArea",
+            Some(&terminal)
+        ));
+        assert!(!is_text_area_outside_terminal(
+            "AXTextField",
+            Some(&terminal)
+        ));
+        assert!(!is_text_area_outside_terminal("AXTextArea", Some(&[])));
+        assert!(!is_text_area_outside_terminal("AXTextArea", None));
     }
 
     #[test]

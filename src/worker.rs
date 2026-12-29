@@ -35,8 +35,8 @@ use crate::core::planner;
 use crate::core::settings::Settings;
 use crate::core::typed_line::TypedLine;
 use crate::core::types::{
-    AppKind, AtCursor, Chord, CopyMiss, EditState, FieldId, InputEvent, KeyClass, KeyStroke,
-    LayoutId, LineSnapshot, OutChar, Pasted, Plan, Probe, SourceKeys,
+    AppKind, AtCursor, Chord, Copied, CopyMiss, EditState, FieldId, InputEvent, KeyClass,
+    KeyStroke, LayoutId, LineSnapshot, OutChar, Pasted, Plan, Probe, SourceKeys,
 };
 use crate::platform::macos::app_kind;
 use crate::platform::{Alert, Clipboard, Injector, LayoutProvider, ScreenReader, SelectionReader};
@@ -151,6 +151,9 @@ struct Replaced {
     new: String,
     from: LayoutId,
     to: LayoutId,
+    /// The text area of VS Code it was typed into: it is turned back only where the text
+    /// is seen before the cursor there.
+    input: Option<FieldId>,
 }
 
 impl Line {
@@ -490,6 +493,8 @@ pub struct Operation {
     dragged: bool,
     /// See `Line::stirred`.
     stirred: bool,
+    /// The text area whose selection was proven, in the VS Code family.
+    input: Cell<Option<FieldId>>,
     started: Instant,
     /// The record of this trigger, filled in as the operation goes.
     details: Cell<Details>,
@@ -768,6 +773,7 @@ impl<L: LayoutProvider> Engine<L> {
         let job = Job::Operation(Box::new(Operation {
             dragged,
             stirred: line.stirred,
+            input: Cell::new(None),
             line: snapshot,
             events: line.events,
             app: front.kind,
@@ -1346,6 +1352,7 @@ where
                 new,
                 from: converted.from,
                 to: converted.to,
+                input: None,
             };
             return self.finish(job, replaced);
         }
@@ -1354,6 +1361,7 @@ where
             new: converted.text,
             from: converted.from,
             to: converted.to,
+            input: job.input.get(),
         };
         if self.put(job, 0, &replaced.new, to) {
             self.finish(job, replaced);
@@ -1474,6 +1482,11 @@ where
             Probe::NotAsked => Ax::NotAsked,
         };
         job.note(|d| d.ax = ax);
+        // Read before the copy: what a text area of VS Code must agree with.
+        let ax_text = match &answer {
+            Probe::Text(text) if vscode => Some(text.clone()),
+            _ => None,
+        };
         let found = |read| job.note(|d| d.read = read);
         match answer {
             // The terminal has no selection, but the mouse was dragged: the program in it
@@ -1543,6 +1556,7 @@ where
             erase: 0,
         });
         let (miss, note) = (copied.miss, copied.from_empty_selection);
+        let proven_input = vscode && self.proven_input(job, ax_text.as_deref(), &copied);
         let had_text = matches!(copied.probe, Probe::Text(_));
         let several = matches!(&copied.probe, Probe::Text(text) if planner::several_lines(text));
         let probe = planner::selected_text(
@@ -1551,11 +1565,13 @@ where
                 vscode,
                 copies_only_selections: app_kind::copies_nothing_without_selection(&job.app_id),
                 selected: at.selected,
+                proven_input,
             },
         );
         found(match (&probe, miss) {
             (_, Some(CopyMiss::Concealed)) => Read::Concealed,
             (_, Some(CopyMiss::NotText)) => Read::NotText,
+            (Probe::Text(_), _) if proven_input => Read::InputCopy,
             (Probe::Text(_), _) => Read::Copy,
             (Probe::NotAsked, _) => Read::NotSent,
             (Probe::Empty, _) if note == Some(true) => Read::EditorNoteEmpty,
@@ -1570,6 +1586,29 @@ where
             (Probe::Unavailable, _) => Read::CopyUnusable,
         });
         probe
+    }
+
+    /// A copy without the editor's note is a selection of a text input only if the input
+    /// itself reported the same one line, and it is positively not the terminal.
+    fn proven_input(&self, job: &Operation, selected: Option<&str>, copied: &Copied) -> bool {
+        let (Probe::Text(text), None, Some(selected)) =
+            (&copied.probe, copied.from_empty_selection, selected)
+        else {
+            return false;
+        };
+        if text.contains(['\n', '\r', '\u{2028}', '\u{2029}']) {
+            return false;
+        }
+        if text != selected {
+            job.left(Rule::CopyDiffers);
+            return false;
+        }
+        let area = self.screen.text_area(SCREEN_LIMIT);
+        if area.is_none() {
+            job.left(Rule::NotTextArea);
+        }
+        job.input.set(area);
+        area.is_some()
     }
 
     /// The clipboard text, only if it was copied right after the drag, is plain, is one line
@@ -1625,6 +1664,9 @@ where
         let Some(to) = job.pair.get(last.from) else {
             return job.left(Rule::NoPair);
         };
+        if let Some(area) = last.input {
+            return self.turn_back_in_input(job, last, area, to);
+        }
         let at = if planner::reads_screen(job.app) {
             let units = last.new.encode_utf16().count();
             self.at_cursor(job, units)
@@ -1641,6 +1683,20 @@ where
         self.swap_back(job, last, erase, to);
     }
 
+    /// A text area of VS Code: Backspaces only where the converted text is seen right before
+    /// the cursor of the same element, with nothing selected.
+    fn turn_back_in_input(&self, job: &Operation, last: &Replaced, area: FieldId, to: &LayoutMap) {
+        let at = self.at_cursor(job, last.new.encode_utf16().count());
+        let seen = self.screen.text_area(SCREEN_LIMIT) == Some(area)
+            && !at.selected
+            && !at.unsure
+            && at.before.is_some_and(|before| before.ends_with(&last.new));
+        match planner::backspaces(&last.new) {
+            Some(erase) if seen => self.swap_back(job, last, erase, to),
+            _ => self.refuse(job, Rule::TurnBackUnverified),
+        }
+    }
+
     fn swap_back(&self, job: &Operation, last: &Replaced, erase: usize, to: &LayoutMap) {
         if self.put(job, erase, &last.old, to) {
             let replaced = Replaced {
@@ -1648,6 +1704,7 @@ where
                 new: last.old.clone(),
                 from: last.to,
                 to: last.from,
+                input: last.input,
             };
             self.finish(job, replaced);
         }
@@ -1895,7 +1952,7 @@ mod tests {
 
     use super::*;
     use crate::core::layout_map::LayoutMap;
-    use crate::core::types::{Copied, KeyClass, Mods};
+    use crate::core::types::{KeyClass, Mods};
 
     const EN: LayoutId = LayoutId(1);
     const RU: LayoutId = LayoutId(2);
@@ -1992,6 +2049,8 @@ mod tests {
         texts: Mutex<VecDeque<String>>,
         /// Every read shows something else.
         flicker: AtomicBool,
+        /// The focused text area outside the terminal.
+        area: Mutex<Option<FieldId>>,
     }
 
     impl ScreenReader for Screen {
@@ -2025,6 +2084,10 @@ mod tests {
 
         fn editable(&self, _limit: Duration) -> Option<bool> {
             *self.editable.lock().unwrap()
+        }
+
+        fn text_area(&self, _limit: Duration) -> Option<FieldId> {
+            *self.area.lock().unwrap()
         }
     }
 
@@ -2151,6 +2214,7 @@ mod tests {
                         editable: Mutex::new(Some(true)),
                         texts: Mutex::default(),
                         flicker: AtomicBool::new(false),
+                        area: Mutex::default(),
                     },
                     clipboard: Board {
                         log: log.clone(),
@@ -4693,6 +4757,115 @@ mod tests {
             let (done, why) = drag_over(&mut rig, selected);
             assert_eq!(why, expected, "{selected}");
             assert_eq!(typed_over(&done), selected == "gg");
+        }
+    }
+
+    const AREA: FieldId = FieldId {
+        pid: 1,
+        window: 2,
+        element: 3,
+    };
+
+    /// VS Code with `selected` reported and copied without a note, in `area`.
+    fn panel(selected: &str, copied: &str, area: Option<FieldId>) -> Rig {
+        let mut rig = Rig::new();
+        front(&rig, VSCODE);
+        click(&mut rig);
+        accessibility(&rig, Probe::Text(selected.into()));
+        copies(&rig, Probe::Text(copied.into()), None);
+        *rig.worker.screen.area.lock().unwrap() = area;
+        rig
+    }
+
+    #[test]
+    fn a_selection_in_a_text_area_of_vs_code_is_typed_over() {
+        for (selected, converted, layout) in [("gh", "пр", 2), ("пр", "gh", 1)] {
+            let mut rig = panel(selected, selected, Some(AREA));
+            if layout == 1 {
+                rig.engine.layouts.current.store(RU.0, Ordering::Release);
+            }
+            assert_eq!(
+                run_selection(&mut rig),
+                [
+                    "Copy".into(),
+                    format!("type 0 {converted}"),
+                    format!("select {layout}"),
+                    "release".into()
+                ]
+            );
+            assert_eq!(
+                record(&rig).1,
+                [
+                    "selection",
+                    "copy_equal_to_selection_in_text_area",
+                    "converted",
+                    "-"
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn a_copy_that_is_not_proven_gives_the_sound() {
+        let not_area = "vscode_focus_not_a_text_area_outside_the_terminal";
+        for (selected, copied, area, rule) in [
+            // The terminal, or a class list that cannot be read.
+            ("gh", "gh", None, not_area),
+            ("gh", "gh\n", Some(AREA), "selection_cannot_be_used"),
+            ("g", "gh", Some(AREA), "vscode_copy_differs_from_selection"),
+            ("gh\ngh", "gh\ngh", Some(AREA), "selection_cannot_be_used"),
+        ] {
+            let mut rig = panel(selected, copied, area);
+            assert_eq!(
+                run_selection(&mut rig),
+                ["Copy", "beep", "release"],
+                "{copied:?}"
+            );
+            assert_eq!(record(&rig).1[3], rule, "{copied:?}");
+        }
+        // Accessibility reports nothing: as before.
+        let mut rig = panel("gh", "gh", Some(AREA));
+        accessibility(&rig, Probe::Empty);
+        assert_eq!(run_selection(&mut rig), ["Copy", "beep", "release"]);
+    }
+
+    #[test]
+    fn a_text_area_is_turned_back_only_where_the_text_is_seen() {
+        let converted = |rig: &mut Rig| {
+            assert_eq!(run_selection(rig)[1], "type 0 пр");
+            record(rig);
+        };
+        let mut rig = panel("gh", "gh", Some(AREA));
+        converted(&mut rig);
+        rig.shows("x пр", false);
+        assert_eq!(
+            run_selection(&mut rig),
+            ["type 2 gh", "select 1", "release"]
+        );
+        // And forth again, still only by sight.
+        rig.shows("x gh", false);
+        assert_eq!(
+            run_selection(&mut rig),
+            ["type 2 пр", "select 2", "release"]
+        );
+        type Spoil = fn(&Rig);
+        let spoils: [Spoil; 4] = [
+            |rig| rig.shows("x пр and more", false),
+            |rig| rig.shows("x пр", true),
+            |rig| {
+                *rig.worker.screen.at.lock().unwrap() = AtCursor::default();
+            },
+            |rig| {
+                rig.shows("x пр", false);
+                *rig.worker.screen.area.lock().unwrap() = None;
+            },
+        ];
+        for spoil in spoils {
+            let mut rig = panel("gh", "gh", Some(AREA));
+            converted(&mut rig);
+            spoil(&rig);
+            assert_eq!(run_selection(&mut rig), ["beep", "release"]);
+            assert_eq!(record(&rig).1[3], "turn_back_not_verified");
         }
     }
 }

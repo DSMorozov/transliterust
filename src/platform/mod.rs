@@ -45,6 +45,12 @@ pub trait SelectionReader {
     fn read(&self, limit: Duration) -> Probe;
 
     /// Whether text can be put into the focused element; `None` if that cannot be told.
+    /// The focused element if it is positively a text area of a web interface that can be
+    /// edited and is not a terminal. `None` if it is not, or if that cannot be read.
+    fn text_area(&self, _limit: Duration) -> Option<FieldId> {
+        None
+    }
+
     fn editable(&self, _limit: Duration) -> Option<bool> {
         None
     }

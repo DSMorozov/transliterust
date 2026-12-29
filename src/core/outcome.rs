@@ -71,6 +71,7 @@ names!(
         Spreadsheet = "spreadsheet",
         NotSent = "shortcut_not_sent",
         DragClipboard = "clipboard_after_drag",
+        InputCopy = "copy_equal_to_selection_in_text_area",
     }
 );
 
@@ -140,6 +141,9 @@ names!(
         /// Ctrl+E is needed, and a blank that the screen does not show may be at the end.
         BlankNotExcluded = "screen_cannot_exclude_blank_at_end",
         NothingKept = "terminal_no_typed_keys_for_this_drag",
+        /// VS Code family, a copy without the editor's note.
+        NotTextArea = "vscode_focus_not_a_text_area_outside_the_terminal",
+        CopyDiffers = "vscode_copy_differs_from_selection",
         CursorUnseen = "screen_cannot_show_where_the_cursor_is",
         TooShort = "drag_selection_too_short",
         DoubleClick = "terminal_double_click_selection_not_readable",

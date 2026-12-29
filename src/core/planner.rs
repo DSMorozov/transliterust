@@ -35,6 +35,9 @@ pub struct CopyFacts {
     pub copies_only_selections: bool,
     /// Accessibility reports a selected range, so the copy is that selection.
     pub selected: bool,
+    /// VS Code family: the copy is one line, equals the selected text that Accessibility
+    /// reported for a text area that is not the terminal.
+    pub proven_input: bool,
 }
 
 /// Whether the text around the cursor shows that nothing is selected: a cursor without a range
@@ -55,8 +58,9 @@ pub fn cursor_without_selection(at: &AtCursor) -> bool {
 /// Many editors copy the current line when nothing is selected, with or without its line break,
 /// and where Cmd+C copies an object (a page element, an event, a shape) several lines come out.
 /// Copied text is therefore a selection only with proof: the editor's note, a reported range,
-/// or an application measured to copy nothing without a selection. In the VS Code family a copy without the
-/// editor note comes from the terminal or another place where pasting would not replace it.
+/// or an application measured to copy nothing without a selection. In the VS Code family a copy
+/// without the editor note may come from the terminal or another place where typing would not
+/// replace it: it needs the proof of a text input.
 pub fn selected_text(copied: Copied, facts: CopyFacts) -> Probe {
     let Probe::Text(text) = copied.probe else {
         return copied.probe;
@@ -70,7 +74,11 @@ pub fn selected_text(copied: Copied, facts: CopyFacts) -> Probe {
         return Probe::Empty;
     }
     if facts.vscode {
-        return Probe::Unavailable;
+        return if facts.proven_input {
+            Probe::Text(text)
+        } else {
+            Probe::Unavailable
+        };
     }
     if !facts.selected && !facts.copies_only_selections {
         return Probe::Unavailable;
@@ -836,6 +844,13 @@ mod tests {
         assert_eq!(is("a\nb\n", Some(true), vscode), Probe::Empty);
         assert_eq!(is("gh", None, vscode), Probe::Unavailable);
         assert_eq!(is("rm -rf x\nls", None, vscode), Probe::Unavailable);
+        // An input of the interface, proven by the caller.
+        let input = CopyFacts {
+            proven_input: true,
+            ..vscode
+        };
+        assert_eq!(is("gh", None, input), text("gh"));
+        assert_eq!(is("gh", Some(true), input), Probe::Empty);
     }
 
     #[test]
