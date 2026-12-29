@@ -101,6 +101,8 @@ pub struct TerminalRule {
     /// The screen after the selection must be the rest of the typed line, which rules out a
     /// selection in earlier output or in a full-screen program.
     pub screen_checked: bool,
+    /// The screen text can be read, and shows Claude Code's input field.
+    pub screen_text: bool,
 }
 
 /// The terminal rule, the one place to change after further measurements: in which terminals
@@ -114,13 +116,55 @@ pub fn terminal_replaces(bundle_id: &str) -> Option<TerminalRule> {
         "com.apple.Terminal" => Some(TerminalRule {
             clicks_move_cursor: false,
             screen_checked: true,
+            screen_text: false,
         }),
         "com.mitchellh.ghostty" => Some(TerminalRule {
             clicks_move_cursor: true,
             screen_checked: false,
+            screen_text: true,
         }),
         _ => None,
     }
+}
+
+/// The text of the remembered keys; `None` if a key has no character in the pair.
+pub fn typed_text(keys: &[KeyStroke], pair: &LayoutPair) -> Option<String> {
+    keys.iter()
+        .map(|key| {
+            pair.render(std::slice::from_ref(key), key.layout)
+                .chars()
+                .next()
+        })
+        .collect()
+}
+
+/// Whether the input field on the screen ends with what was typed. Blanks at the end of a row
+/// are not shown. In a field of several rows the breaks may have replaced spaces, so blanks do
+/// not count there.
+pub fn field_ends_with(rows: &[String], typed: &str) -> bool {
+    let typed = comparable(typed.trim_end());
+    if typed.is_empty() {
+        return false;
+    }
+    match rows {
+        [row] => comparable(row.trim_end()).ends_with(&typed),
+        rows => {
+            let dense = |text: &str| -> String { text.split_whitespace().collect() };
+            dense(&comparable(&rows.concat())).ends_with(&dense(&typed))
+        }
+    }
+}
+
+/// How many times `selected` stands in the row of the input field.
+pub fn times_in_field(row: &str, selected: &str) -> usize {
+    let row: Vec<char> = comparable(row).chars().collect();
+    let wanted: Vec<char> = comparable(selected).chars().collect();
+    if wanted.is_empty() {
+        return 0;
+    }
+    row.windows(wanted.len())
+        .filter(|window| *window == wanted.as_slice())
+        .count()
 }
 
 /// Whether the text after the selection is what follows it in the typed line `tail`, and

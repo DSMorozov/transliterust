@@ -1,5 +1,6 @@
 //! Platform independent logic. No system imports here.
 
+pub mod claude_prompt;
 pub mod convert;
 pub mod drag;
 pub mod field_memory;
