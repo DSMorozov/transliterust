@@ -1,8 +1,8 @@
 //! Selection reading through Accessibility (slice S6).
 //!
 //! An empty answer is reported as it is; some applications give it while text is selected
-//! (`app_kind::trusts_empty_selection`). `AXValue` is never read: in a terminal it is the
-//! whole scrollback.
+//! (`app_kind::trusts_empty_selection`). `AXValue` is read only by `screen_text`: in a
+//! terminal it can be the whole scrollback.
 
 use std::ptr::NonNull;
 use std::time::{Duration, Instant};
@@ -29,6 +29,11 @@ const NOT_EDITABLE: [&str; 9] = [
     "AXImage",
     "AXLink",
 ];
+
+/// Characters kept from the end of the screen text: more than any window shows.
+const SCREEN_CHARS: usize = 20_000;
+/// A longer text is not copied at all.
+const MAX_SCREEN_UNITS: isize = 2_000_000;
 
 /// A timeout of zero would mean the system default of several seconds.
 const MIN_TIMEOUT: Duration = Duration::from_millis(10);
@@ -71,6 +76,13 @@ impl ScreenReader for AxSelection {
         at
     }
 
+    fn screen_text(&self, limit: Duration) -> Option<String> {
+        let focused = focused_element(limit)?;
+        let value = attribute(&focused, "AXValue").ok()?;
+        let text = value.downcast::<CFString>().ok()?;
+        (text.length() <= MAX_SCREEN_UNITS).then(|| tail_of(&text.to_string(), SCREEN_CHARS))
+    }
+
     fn field(&self, limit: Duration) -> Option<FieldId> {
         let focused = focused_element(limit)?;
         let mut pid = 0;
@@ -87,6 +99,11 @@ impl ScreenReader for AxSelection {
             element: CFHash(Some(&focused)) as u64,
         })
     }
+}
+
+fn tail_of(text: &str, chars: usize) -> String {
+    let skip = text.chars().count().saturating_sub(chars);
+    text.chars().skip(skip).collect()
 }
 
 /// A request that took the whole limit was cut off (less a margin for the rounding of the
