@@ -17,7 +17,7 @@
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -30,6 +30,7 @@ use crate::core::drag;
 use crate::core::field_memory::FieldMemory;
 use crate::core::hotkey::DoubleTap;
 use crate::core::layout_map::{LayoutMap, LayoutPair};
+use crate::core::live_field::{self, Removed, Slot};
 use crate::core::outcome::{Ax, Details, Outcome, Path, Read, Record, Rule};
 use crate::core::planner;
 use crate::core::settings::Settings;
@@ -51,10 +52,9 @@ const MAX_AGE: Duration = Duration::from_millis(400);
 /// How long the keys are held for a selection, counted anew before each long step. The tap
 /// caps the whole hold.
 const SELECTION_HOLD: Duration = Duration::from_secs(3);
-/// Ghostty serves its screen text from a cache of half a second (measured: 507 to 532 ms).
+/// Ghostty serves its screen text from a copy that lives half a second from the read that
+/// filled it (measured: 502 to 549 ms); a read this long after the previous one is new.
 pub const SCREEN_SETTLE: Duration = Duration::from_millis(550);
-/// Longest wait for a screen text that is new enough and the same twice.
-const SCREEN_WAIT: Duration = Duration::from_millis(1200);
 /// Text read on each side of the cursor to see whether anything is selected, in UTF-16 units.
 const CURSOR_PROOF_UNITS: usize = 200;
 /// Pause between two looks at a late copy or paste.
@@ -68,8 +68,11 @@ const PANEL_FRESH: Duration = Duration::from_secs(3);
 const MIN_DRAGGED_CHARS: usize = 2;
 /// Time the focused application gets to follow the switch before held keys are re-posted.
 const SETTLE: Duration = Duration::from_millis(50);
-/// Added to the screen's own delay before the field is read again after a replacement.
-const CHECK_MARGIN: Duration = Duration::from_millis(50);
+/// Time the program in the terminal gets to draw what a key did (measured: a read 10 ms after
+/// the key holds it).
+const AFTER_KEY: Duration = Duration::from_millis(30);
+/// Typed at the end of the input to see where it ends, and erased again.
+const MARKER: char = '.';
 
 /// The application in front.
 #[derive(Debug, Default)]
@@ -106,8 +109,6 @@ pub struct Line {
     count_at_press: Option<isize>,
     /// Terminals: the focused element when the latest word was started.
     home: Option<FieldId>,
-    /// When a key, a paste by mouse or our own typing may last have changed the text.
-    changed: Option<Instant>,
     /// Since the latest drag nothing was seen that ends a selection of the program in the
     /// terminal: no key but modifiers, Esc and the switching shortcuts, and no button.
     live: bool,
@@ -115,6 +116,39 @@ pub struct Line {
     ended: bool,
     /// The focused element at the latest drag.
     dragged_in: Option<FieldId>,
+    /// Esc presses since the latest drag: a second one clears the program's input.
+    escapes: u8,
+    /// The program's input field as it was at the latest drag.
+    before: Before,
+}
+
+/// The input field of the program in the terminal before anything is sent to it.
+#[derive(Clone, Debug, Default)]
+enum Before {
+    /// No drag whose field is to be read.
+    #[default]
+    NotWanted,
+    Wanted,
+    /// `None`: the field was not found.
+    Read(Option<Field>),
+}
+
+/// The field as read from the screen.
+#[derive(Clone, Debug)]
+struct Field {
+    rows: Vec<String>,
+    /// The program takes keys as commands.
+    vim: bool,
+}
+
+/// How a replacement in the program's selection is turned back.
+#[derive(Clone, Debug)]
+struct Live {
+    area: FieldId,
+    /// Where the text stands, if that could be told.
+    slot: Option<Slot>,
+    /// Left arrow presses from the end of the input to the end of the text, if countable.
+    steps: Option<usize>,
 }
 
 /// What is kept for a field that was left.
@@ -134,8 +168,8 @@ struct Replaced {
     /// The text area of VS Code it was typed into: it is turned back only where the text
     /// is seen before the cursor there.
     input: Option<FieldId>,
-    /// The element where it replaced a selection of the program in the terminal.
-    live: Option<FieldId>,
+    /// Set where it replaced a selection of the program in the terminal.
+    live: Option<Live>,
 }
 
 impl Replaced {
@@ -147,7 +181,7 @@ impl Replaced {
             from: self.to,
             to: self.from,
             input: self.input,
-            live: self.live,
+            live: self.live.clone(),
         }
     }
 }
@@ -211,10 +245,13 @@ impl Line {
             }
         );
         let ends = match event {
-            InputEvent::Key { stroke, class, .. } => {
-                *class != KeyClass::Switch
-                    && !(stroke.code == ESCAPE_CODE && stroke.mods == Mods::default())
+            InputEvent::Key { stroke, class, .. }
+                if stroke.code == ESCAPE_CODE && stroke.mods == Mods::default() =>
+            {
+                self.escapes = self.escapes.saturating_add(1);
+                *class != KeyClass::Switch && self.escapes > 1
             }
+            InputEvent::Key { class, .. } => *class != KeyClass::Switch,
             InputEvent::MouseDown { .. }
             | InputEvent::MouseEdit { .. }
             | InputEvent::Interrupted => true,
@@ -224,6 +261,7 @@ impl Line {
             let copied = self.drag.is_some_and(|watch| watch.has_copy());
             self.ended |= std::mem::take(&mut self.live) && copied;
             self.drag = None;
+            self.before = Before::NotWanted;
         }
         // Typing is followed by a conversion of what was typed: nothing to say about a drag.
         if typed {
@@ -294,29 +332,16 @@ pub struct Shared {
     busy: AtomicBool,
     /// `Line::acts` when the clipboard was last used.
     clipboard_acts: AtomicU64,
-    /// A replacement in the program's selection whose result is still to be read.
-    check: Mutex<Option<Check>>,
-    /// Such a result was wrong once: the method is not used until the application restarts.
-    live_off: AtomicBool,
+    /// When the screen text of a terminal was last read.
+    screen_read: Mutex<Option<Instant>>,
+    /// Results of the live method that were not recognised, in a row; at two it is not used
+    /// until the application restarts.
+    live_failures: AtomicU32,
     /// Our text is on the clipboard, waiting for a paste that was not taken in time.
     awaited: Mutex<Option<Awaited>>,
     line: Mutex<Line>,
     /// See `set_source_keys`.
     source_keys: Mutex<SourceKeys>,
-}
-
-/// What the input field must show after a replacement of the program's selection.
-#[derive(Debug)]
-struct Check {
-    app: String,
-    area: FieldId,
-    /// The rows of the field for each place the replaced text may have stood at.
-    expected: Vec<Vec<String>>,
-    /// `Line::events` at the replacement: a later one makes the field say nothing.
-    events: u64,
-    selected: usize,
-    due: Instant,
-    again: bool,
 }
 
 /// Where and when a paste was sent that the application has not taken.
@@ -331,8 +356,14 @@ struct Awaited {
 }
 
 impl Shared {
-    fn check(&self) -> MutexGuard<'_, Option<Check>> {
-        self.check.lock().unwrap_or_else(PoisonError::into_inner)
+    fn screen_read(&self) -> MutexGuard<'_, Option<Instant>> {
+        self.screen_read
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn live_off(&self) -> bool {
+        self.live_failures.load(Ordering::Acquire) >= 2
     }
 
     fn awaited(&self) -> MutexGuard<'_, Option<Awaited>> {
@@ -554,7 +585,7 @@ impl<L: LayoutProvider> Engine<L> {
             _ => event,
         };
         let mut line = self.shared.line();
-        // The one terminal whose screen is read, and so the one whose keys are kept.
+        // The one terminal whose screen is read.
         let shows_screen = front.kind == AppKind::Terminal
             && planner::terminal_replaces(&front.id).is_some_and(|rule| rule.screen_text);
         // Nothing is kept of what may have been typed as a secret.
@@ -570,18 +601,6 @@ impl<L: LayoutProvider> Engine<L> {
             line.apply(&InputEvent::Interrupted, front.kind);
         }
         let active = settings.enabled && !settings.excluded_apps.contains(&front.id);
-        if matches!(
-            seen,
-            InputEvent::Key { .. } | InputEvent::MouseEdit { .. } | InputEvent::Interrupted
-        ) && !matches!(
-            seen,
-            InputEvent::Key {
-                class: KeyClass::Copy | KeyClass::InputSource,
-                ..
-            }
-        ) {
-            line.changed = Some(Instant::now());
-        }
         // Cmd+C in a terminal leaves the line, the drag and what can be turned back as they are.
         if let InputEvent::Key {
             class: KeyClass::Copy,
@@ -620,6 +639,12 @@ impl<L: LayoutProvider> Engine<L> {
                     line.live = true;
                     line.ended = false;
                     line.dragged_in = None;
+                    line.escapes = 0;
+                    line.before = if shows_screen {
+                        Before::Wanted
+                    } else {
+                        Before::NotWanted
+                    };
                     let _ = self.jobs.send(Job::Watch);
                 }
                 InputEvent::Key {
@@ -795,27 +820,11 @@ fn app_has_screen_text(job: &Operation) -> bool {
 }
 
 /// Rows of the input field as they are compared: the program draws some blanks as no-break
-/// ones, and none at the end of a row.
+/// ones, and those at the end of a row do not count.
 fn shown(rows: &[String]) -> Vec<String> {
     rows.iter()
         .map(|row| row.replace('\u{a0}', " ").trim_end().to_owned())
         .collect()
-}
-
-/// The rows with `old` replaced by `new`, one candidate for each place where `old` stands.
-fn replacements(rows: &[String], old: &str, new: &str) -> Vec<Vec<String>> {
-    let mut all = Vec::new();
-    for (index, row) in rows.iter().enumerate() {
-        for (at, _) in row.char_indices() {
-            let Some(rest) = row[at..].strip_prefix(old) else {
-                continue;
-            };
-            let mut changed = rows.to_vec();
-            changed[index] = format!("{}{new}{rest}", &row[..at]).trim_end().to_owned();
-            all.push(changed);
-        }
-    }
-    all
 }
 
 /// Why a line is not known from its start.
@@ -1016,73 +1025,55 @@ where
         if !pending {
             *self.shared.awaited() = None;
         }
-        let checking = self.check_live();
-        pending || watching || checking
+        let reading = self.read_dragged_field();
+        pending || watching || reading
     }
 
-    /// Reads the input field some time after a replacement of the program's selection; the
-    /// user's keys are not held for it. True while it is still to be done.
-    fn check_live(&self) -> bool {
-        let mut pending = self.shared.check();
-        let Some(check) = pending.as_mut() else {
-            return false;
+    /// Reads the screen text of the terminal and notes when.
+    fn read_screen(&self) -> Option<String> {
+        let text = self.screen.screen_text(SCREEN_LIMIT);
+        *self.shared.screen_read() = Some(Instant::now());
+        text
+    }
+
+    /// Whether a read of the screen text made now would be a new one.
+    fn screen_expired(&self) -> bool {
+        self.shared
+            .screen_read()
+            .is_none_or(|at| at.elapsed() >= self.screen_settle)
+    }
+
+    /// The program's input field on the screen now.
+    fn read_field(&self) -> Option<Field> {
+        let text = self.read_screen()?;
+        let rows = claude_prompt::input_field(&text)?;
+        Some(Field {
+            rows: shown(&rows),
+            vim: claude_prompt::vim_commands(&text),
+        })
+    }
+
+    /// Reads the field once the program has copied a drag, so that it is known what the field
+    /// held before anything is sent. True while that is still to be done.
+    fn read_dragged_field(&self) -> bool {
+        let dragged_in = {
+            let line = self.shared.line();
+            let waiting = matches!(line.before, Before::Wanted) && line.live;
+            let copied = line.drag.is_some_and(|watch| watch.has_copy());
+            if !(waiting && copied) {
+                return false;
+            }
+            line.dragged_in
         };
-        if Instant::now() < check.due {
+        if !self.screen_expired() {
             return true;
         }
-        let untouched = || self.shared.line().events == check.events;
-        let rows =
-            (untouched() && self.screen.field(SCREEN_LIMIT) == Some(check.area)).then(|| {
-                self.screen
-                    .screen_text(SCREEN_LIMIT)
-                    .and_then(|text| claude_prompt::input_field(&text))
-                    .map(|rows| shown(&rows))
-            });
-        // A key or a click meanwhile: the field may have changed for that reason.
-        let Some(rows) = rows.filter(|_| untouched()) else {
-            *pending = None;
-            return false;
-        };
-        if rows
-            .as_ref()
-            .is_some_and(|rows| check.expected.contains(rows))
-        {
-            *pending = None;
-            return false;
+        let here = dragged_in.is_some() && self.screen.field(SCREEN_LIMIT) == dragged_in;
+        let field = here.then(|| self.read_field()).flatten();
+        let mut line = self.shared.line();
+        if matches!(line.before, Before::Wanted) && line.dragged_in == dragged_in {
+            line.before = Before::Read(field);
         }
-        // The program may not have drawn the change yet.
-        if !check.again {
-            check.again = true;
-            check.due = Instant::now() + self.screen_settle + CHECK_MARGIN;
-            return true;
-        }
-        // Only blanks differ: the drag took a blank that the copy did not show.
-        let squeezed = |rows: &[String]| rows.concat().replace(' ', "");
-        let blanks_only = rows.is_some_and(|rows| {
-            check
-                .expected
-                .iter()
-                .any(|expected| squeezed(expected) == squeezed(&rows))
-        });
-        let rule = if blanks_only {
-            Rule::LiveBlankLost
-        } else {
-            self.shared.live_off.store(true, Ordering::Release);
-            Rule::LiveDiffers
-        };
-        self.alert.beep();
-        (self.shared.journal.0)(&Record {
-            app: check.app.clone(),
-            details: Details {
-                kind: AppKind::Terminal,
-                path: Path::DragClipboard,
-                outcome: Outcome::Refused,
-                rule,
-                selected: check.selected,
-                ..Details::default()
-            },
-        });
-        *pending = None;
         false
     }
 
@@ -1268,16 +1259,55 @@ where
             // The program that owns the selection also takes the clicks.
             rule.clicks_move_cursor |= from_drag;
             let program = from_drag && rule.screen_text;
+            let mut before = None;
             if program {
-                match self.fresh_field(job) {
-                    Ok(rows) => {
-                        return self.replace_live(job, &selected, &converted, to, &rows);
+                before = match self.dragged_field(job) {
+                    Ok(field) => field,
+                    Err(rule) => return job.left(rule),
+                };
+                let dragged_in = self.shared.line().dragged_in;
+                let area = dragged_in.filter(|&area| self.screen.field(SCREEN_LIMIT) == Some(area));
+                // Why the live method is not used, although something was copied.
+                let why = if before.is_none() {
+                    // Not Claude Code, not its ordinary input, or another element.
+                    None
+                } else if self.shared.live_off() {
+                    Some(Rule::LiveDisabled)
+                } else if job.details.get().ax != Ax::Empty {
+                    // It may be the terminal's own selection, which is only visual.
+                    Some(Rule::LiveNotConfirmed)
+                } else if !job.live {
+                    Some(Rule::LiveEnded)
+                } else if area.is_none() {
+                    Some(Rule::LiveElsewhere)
+                } else {
+                    match (&before, area) {
+                        (Some(field), _) if field.vim => Some(Rule::LiveVim),
+                        (Some(field), _) if live_field::count(&field.rows, &selected) == 0 => {
+                            Some(Rule::LiveNotInField)
+                        }
+                        (Some(field), _) if !live_field::tellable(&field.rows, &selected) => {
+                            Some(Rule::LiveAmbiguous)
+                        }
+                        (Some(field), Some(area)) => {
+                            return self.replace_live(
+                                job,
+                                &selected,
+                                &converted,
+                                to,
+                                area,
+                                &field.rows,
+                            );
+                        }
+                        _ => None,
                     }
-                    // Not Claude Code, or not its ordinary input: the typed line is used, and
-                    // Ctrl+E ends whatever is selected there before anything is erased.
-                    Err(Rule::PromptNotFound) => {}
-                    Err(Rule::Changed) => return job.left(Rule::Changed),
-                    Err(why) => return self.refuse(job, why),
+                };
+                // Otherwise the typed line is used, where it is known: Ctrl+E ends whatever is
+                // selected in the program before anything is erased.
+                if let Some(why) = why
+                    && !job.line.known_from_start
+                {
+                    return self.refuse(job, why);
                 }
             }
             // After a double click, or a click and a drag, the cursor may be anywhere in the
@@ -1299,6 +1329,20 @@ where
                 }
             {
                 return self.refuse(job, Rule::TypedElsewhere);
+            }
+            // A dropped file, or a cursor that was inside older text: the field does not
+            // end with the typed keys, or holds the selection twice.
+            if let Some(field) = &before
+                && let Some(typed) = planner::typed_text(&job.line.keys, &job.pair)
+            {
+                if !planner::field_ends_with(&field.rows, &typed) {
+                    return self.refuse(job, Rule::ScreenTailDiffers);
+                }
+                match live_field::count(&field.rows, &selected) {
+                    0 => return self.refuse(job, Rule::NotInCommand),
+                    1 => {}
+                    _ => return self.refuse(job, Rule::FoundTwice),
+                }
             }
             let tail =
                 planner::terminal_tail(&job.line, &selected, &converted.text, &job.pair, rule);
@@ -1324,6 +1368,7 @@ where
                 let at = self
                     .screen
                     .around_cursor(TERMINAL_SCREEN_UNITS, SCREEN_LIMIT);
+                *self.shared.screen_read() = Some(Instant::now());
                 let readable = at.selected && at.after.is_some();
                 if required && !at.selected {
                     return self.refuse(job, Rule::NoRange);
@@ -1374,98 +1419,131 @@ where
         }
     }
 
-    /// A selection that the program in the terminal made at a drag and still holds: one
-    /// Backspace removes exactly it and leaves the cursor in its place, then the converted
-    /// text is typed. Neither Ctrl+E nor the typed line is needed, and Ctrl+E would end the
-    /// selection (measured: artifacts/50-live-selection-keys.md).
+    /// The field as it was at the drag, read now if that is still to be done.
+    fn dragged_field(&self, job: &Operation) -> Result<Option<Field>, Rule> {
+        if matches!(self.shared.line().before, Before::Wanted) {
+            if !self.wait_new_screen(job) {
+                return Err(Rule::Changed);
+            }
+            self.read_dragged_field();
+        }
+        Ok(match &self.shared.line().before {
+            Before::Read(field) => field.clone(),
+            _ => None,
+        })
+    }
+
+    /// Waits until a read of the screen text gives a new one; the user's keys stay held.
+    /// False if nothing may be done any more.
+    fn wait_new_screen(&self, job: &Operation) -> bool {
+        while !self.screen_expired() {
+            if !self.may_go_on(job) {
+                return false;
+            }
+            thread::sleep(FOLLOW_STEP);
+        }
+        self.may_go_on(job)
+    }
+
+    /// A selection that the program in the terminal made at a drag: one Backspace removes it
+    /// (measured: artifacts/50 and 54), and the field is read to see that it did, before the
+    /// converted text is typed. Then Ctrl+E brings the cursor to the end of the line.
     fn replace_live(
         &self,
         job: &Operation,
         selected: &str,
         converted: &Converted,
         to: &LayoutMap,
-        rows: &[String],
+        area: FieldId,
+        before: &[String],
     ) {
-        if self.shared.live_off.load(Ordering::Acquire) {
-            return self.refuse(job, Rule::LiveOff);
-        }
-        // Without this answer it may be the terminal's own selection, which is only visual.
-        if job.details.get().ax != Ax::Empty {
-            return self.refuse(job, Rule::LiveNotConfirmed);
-        }
-        if !job.live {
-            return self.refuse(job, Rule::LiveEnded);
-        }
-        let dragged_in = self.shared.line().dragged_in;
-        let Some(area) = dragged_in.filter(|&area| self.screen.field(SCREEN_LIMIT) == Some(area))
-        else {
-            return self.refuse(job, Rule::LiveElsewhere);
-        };
-        let expected = replacements(&shown(rows), selected, &converted.text);
-        if expected.is_empty() {
-            return self.refuse(job, Rule::LiveNotInField);
-        }
-        if !self.may_go_on(job) {
+        if !self.wait_new_screen(job) {
             return job.left(Rule::Changed);
         }
-        self.injector
-            .type_over(1, &planner::typed_chars(&converted.text, to));
+        let outcome = |after: &Option<Field>| match after {
+            Some(after) => live_field::removed(before, selected, &after.rows),
+            None => Removed::Other,
+        };
+        self.injector.type_over(1, &[]);
+        thread::sleep(AFTER_KEY);
+        let mut removed = outcome(&self.read_field());
+        // The program may not have drawn the change yet.
+        if removed == Removed::Nothing && self.wait_new_screen(job) {
+            removed = outcome(&self.read_field());
+        }
+        let put_back = |text: &str| {
+            self.injector.type_over(0, &planner::typed_chars(text, to));
+        };
+        // A click moved the cursor, or the keys are no longer held: nothing more is sent.
+        if !self.may_go_on(job) {
+            self.drop_drag(true);
+            return self.refuse(job, Rule::LiveInterrupted);
+        }
+        let (slot, blank, rule) = match removed {
+            Removed::Selection(slot) => (slot, "", Rule::LiveReplaced),
+            Removed::SelectionAndBlank(slot) => (slot, " ", Rule::LiveReplacedBlank),
+            // Not selected in the input: the Backspace took its last character.
+            Removed::LastCharacter(c) => {
+                put_back(&c.to_string());
+                return self.live_refusal(job, Rule::LiveNotInPrompt);
+            }
+            // Most likely a blank at the end, which the screen does not show.
+            Removed::Nothing => {
+                put_back(" ");
+                return self.live_refusal(job, Rule::LiveNothingRemoved);
+            }
+            Removed::Other => {
+                let failures = self.shared.live_failures.fetch_add(1, Ordering::AcqRel) + 1;
+                self.drop_drag(true);
+                let rule = if failures < 2 {
+                    Rule::LiveDiffers
+                } else {
+                    Rule::LiveDisabled
+                };
+                return self.refuse(job, rule);
+            }
+        };
+        self.shared.live_failures.store(0, Ordering::Release);
+        let new = format!("{}{blank}", converted.text);
+        put_back(&new);
+        if !self.injector.chord(drag::LINE_END) {
+            log::warn!("could not send the line end");
+        }
         job.converted();
-        job.left(Rule::LiveReplaced);
+        job.left(rule);
+        // A word longer than a row hides nothing at its break, which cannot be counted then.
+        let split_words = before.iter().rev().skip(1).any(|row| !row.contains(' '));
+        let steps = slot.as_ref().and_then(|slot| slot.steps_back(split_words));
         self.finish(
             job,
             Replaced {
-                old: selected.to_owned(),
-                new: converted.text.clone(),
+                old: format!("{selected}{blank}"),
+                new,
                 from: converted.from,
                 to: converted.to,
                 input: None,
-                live: Some(area),
+                live: Some(Live { area, slot, steps }),
             },
         );
-        *self.shared.check() = Some(Check {
-            app: job.app_id.clone(),
-            area,
-            expected,
-            events: job.events,
-            selected: selected.chars().count(),
-            due: Instant::now() + self.screen_settle + CHECK_MARGIN,
-            again: false,
-        });
     }
 
-    /// Waits until the screen text can show the last change, then until two reads agree on the
-    /// input field. The user's keys stay held.
-    ///
-    /// That the text is new rests on the wait alone: Ghostty serves the same stored text for
-    /// half a second, so the second read differs only if that copy ran out between the two.
-    fn fresh_field(&self, job: &Operation) -> Result<Vec<String>, Rule> {
-        let deadline = Instant::now() + SCREEN_WAIT;
-        let mut last = None;
-        loop {
-            if !self.may_go_on(job) {
-                return Err(Rule::Changed);
-            }
-            if self.screen_is_current() {
-                let read = self
-                    .screen
-                    .screen_text(SCREEN_LIMIT)
-                    .and_then(|text| claude_prompt::input_field(&text));
-                if last.as_ref() == Some(&read) {
-                    return read.ok_or(Rule::PromptNotFound);
-                }
-                last = Some(read);
-            }
-            if Instant::now() >= deadline {
-                return Err(Rule::ScreenStale);
-            }
-            thread::sleep(FOLLOW_STEP);
+    /// The field is as it was; the drag is used up.
+    fn live_refusal(&self, job: &Operation, rule: Rule) {
+        self.shared.live_failures.store(0, Ordering::Release);
+        self.drop_drag(false);
+        self.refuse(job, rule);
+    }
+
+    /// Nothing is selected in the program any more.
+    fn drop_drag(&self, line_unknown: bool) {
+        let mut line = self.shared.line();
+        line.drag = None;
+        line.before = Before::NotWanted;
+        line.live = false;
+        line.ended = false;
+        if line_unknown {
+            line.typed.lose();
         }
-    }
-
-    fn screen_is_current(&self) -> bool {
-        let changed = self.shared.line().changed;
-        changed.is_none_or(|at| at.elapsed() >= self.screen_settle)
     }
 
     /// Accessibility first, then Cmd+C where its "nothing selected" cannot be trusted.
@@ -1659,8 +1737,8 @@ where
         if let Some(area) = last.input {
             return self.turn_back_in_input(job, last, area, to);
         }
-        if let Some(area) = last.live {
-            return self.turn_back_live(job, last, area, to);
+        if let Some(live) = &last.live {
+            return self.turn_back_live(job, last, live, to);
         }
         let at = if planner::reads_screen(job.app) {
             let units = last.new.encode_utf16().count();
@@ -1692,21 +1770,50 @@ where
         }
     }
 
-    /// The cursor is right after the text that replaced the program's selection, and since
-    /// then there was no key and no button (else the engine would not ask): as many
-    /// Backspaces as it has characters, then the original (measured).
-    fn turn_back_live(&self, job: &Operation, last: &Replaced, area: FieldId, to: &LayoutMap) {
-        let here = self.screen.field(SCREEN_LIMIT) == Some(area);
-        let Some(erase) = planner::backspaces(&last.new).filter(|_| here) else {
+    /// Turns back a replacement in the program's input. Since it there was no key and no
+    /// button (else the engine would not ask), so the cursor is at the end of the line. A
+    /// marker typed there shows that the field still holds the text, and how many blanks the
+    /// screen does not show at its end. Then Left to the text, Backspaces, the original, and
+    /// Ctrl+E (measured: artifacts/54).
+    fn turn_back_live(&self, job: &Operation, last: &Replaced, live: &Live, to: &LayoutMap) {
+        let here = self.screen.field(SCREEN_LIMIT) == Some(live.area);
+        let (Some(slot), Some(steps), Some(erase), true) =
+            (&live.slot, live.steps, planner::backspaces(&last.new), here)
+        else {
             return self.refuse(job, Rule::TurnBackUnverified);
         };
         if !self.may_go_on(job) {
             return job.left(Rule::Changed);
         }
-        // What was expected of the replacement is no longer in the field.
-        *self.shared.check() = None;
+        let marker = planner::typed_chars(&MARKER.to_string(), to);
+        self.injector.type_over(0, &marker);
+        thread::sleep(AFTER_KEY);
+        let field = self
+            .wait_new_screen(job)
+            .then(|| self.read_field())
+            .flatten();
+        if !self.may_go_on(job) {
+            return self.refuse(job, Rule::LiveInterrupted);
+        }
+        // Without the field it is not known where the marker went: nothing more is sent.
+        let Some(field) = field else {
+            return self.refuse(job, Rule::TurnBackUnverified);
+        };
+        self.injector.type_over(1, &[]);
+        let expected = slot.with(&last.new);
+        let Some(hidden) = live_field::hidden_blanks(&field.rows, &expected, MARKER) else {
+            return self.refuse(job, Rule::TurnBackUnverified);
+        };
+        for _ in 0..steps + hidden {
+            if !self.injector.chord(Chord::Left) {
+                return job.left(Rule::Changed);
+            }
+        }
         self.injector
             .type_over(erase, &planner::typed_chars(&last.old, to));
+        if !self.injector.chord(drag::LINE_END) {
+            log::warn!("could not send the line end");
+        }
         job.converted();
         self.finish(job, last.swapped());
     }
@@ -1893,7 +2000,6 @@ where
             // it can be converted.
             // After a replaced selection of the program the cursor is inside the line.
             let terminal = job.app == AppKind::Terminal && unchanged && replaced.live.is_none();
-            line.changed = Some(Instant::now());
             match terminal
                 .then(|| planner::retyped(&job.line.keys, &replaced.old, &replaced.new, &job.pair))
                 .flatten()
@@ -1908,6 +2014,7 @@ where
             line.drag = None;
             line.live = false;
             line.ended = false;
+            line.before = Before::NotWanted;
             if unchanged && replaced.live.is_some() {
                 line.clicks = 0;
             }
@@ -1932,7 +2039,6 @@ where
             .map(|&key| KeyStroke { layout: to, ..key })
             .collect();
         let mut line = self.shared.line();
-        line.changed = Some(Instant::now());
         if line.events == job.events {
             line.typed.replace_tail(new.len(), &new);
         } else {
@@ -2054,18 +2160,20 @@ mod tests {
         editable: Mutex<Option<bool>>,
         /// The screen texts of the next reads; the last one stays.
         texts: Mutex<VecDeque<String>>,
-        /// Every read shows something else.
-        flicker: AtomicBool,
+        /// When the screen text was read.
+        reads: Mutex<Vec<Instant>>,
+        /// A click lands during the next read of the screen.
+        click_at_read: Mutex<Option<Arc<Shared>>>,
         /// The focused text area outside the terminal.
         area: Mutex<Option<FieldId>>,
     }
 
     impl ScreenReader for Screen {
         fn screen_text(&self, _limit: Duration) -> Option<String> {
-            static READS: AtomicU32 = AtomicU32::new(0);
-            if self.flicker.load(Ordering::Acquire) {
-                let n = READS.fetch_add(1, Ordering::AcqRel);
-                return Some(claude_screen(&format!("\u{276f}\u{a0}{n}")));
+            self.reads.lock().unwrap().push(Instant::now());
+            if let Some(shared) = self.click_at_read.lock().unwrap().take() {
+                let click = InputEvent::MouseDown { t_ns: 0 };
+                shared.line().apply(&click, AppKind::Terminal);
             }
             let mut texts = self.texts.lock().unwrap();
             if texts.len() > 1 {
@@ -2220,7 +2328,8 @@ mod tests {
                         selected: Mutex::new(Probe::Empty),
                         editable: Mutex::new(Some(true)),
                         texts: Mutex::default(),
-                        flicker: AtomicBool::new(false),
+                        reads: Mutex::default(),
+                        click_at_read: Mutex::default(),
                         area: Mutex::default(),
                     },
                     clipboard: Board {
@@ -4182,82 +4291,149 @@ mod tests {
         let mut rig = Rig::new();
         front(&rig, GHOSTTY);
         at_field(&rig, 7);
-        on_screen(&rig, &[field]);
-        drag_again(&mut rig, copied);
+        drag_again(&mut rig, field, copied);
         rig
     }
 
-    fn drag_again(rig: &mut Rig, copied: &str) {
+    fn drag_again(rig: &mut Rig, field: &str, copied: &str) {
+        on_screen(rig, &[field]);
         dragged(rig);
         program_copies(rig, copied, None);
-        // The worker notes the element and sees the copy.
+        // The worker notes the element, sees the copy and reads the field.
         serve(rig);
         assert!(rig.worker.follow_up());
     }
 
-    const LIVE: [&str; 3] = ["type 1 ри", "select 2", "release"];
+    /// The trigger, with `after` on the screen once the Backspace is sent.
+    fn leaves(rig: &mut Rig, after: &[&str]) -> (Vec<String>, &'static str) {
+        on_screen(rig, after);
+        let done = run_selection(rig);
+        (done, record(rig).1[3])
+    }
 
-    /// The field as it is read after a replacement; what the log then says, if anything.
-    fn checked_field(rig: &mut Rig, field: &str) -> Vec<&'static str> {
-        on_screen(rig, &[field]);
-        rig.records.lock().unwrap().clear();
-        for _ in 0..2 {
-            thread::sleep(CHECK_MARGIN + Duration::from_millis(10));
-            rig.worker.follow_up();
-        }
-        assert!(rig.shared().check().is_none());
-        let done = std::mem::take(&mut *rig.log.lock().unwrap());
-        let records = std::mem::take(&mut *rig.records.lock().unwrap());
-        assert_eq!(
-            done.len(),
-            records.len(),
-            "a sound with each line: {done:?}"
-        );
-        records
-            .iter()
-            .map(|record| record.details.rule.name())
-            .collect()
+    const REPLACED_LIVE: &str = "replaced_in_live_selection";
+    const WITH_BLANK: &str = "replaced_in_live_selection_with_blank_restored";
+    const DIFFERS: &str = "live_selection_result_differs";
+    const DISABLED: &str = "live_selection_result_differs_twice_method_switched_off";
+    const ENDED: &str = "live_selection_ended_by_key_or_click";
+    const UNVERIFIED: &str = "turn_back_not_verified";
+
+    fn acts(list: &[&str]) -> Vec<String> {
+        list.iter().map(ToString::to_string).collect()
+    }
+
+    /// One Backspace, `typed`, Ctrl+E.
+    fn replacing(typed: &str) -> Vec<String> {
+        acts(&["type 1 ", typed, "LineEnd", "select 2", "release"])
     }
 
     #[test]
-    fn a_live_selection_is_removed_by_one_backspace_and_typed_over() {
-        let mut rig = live("alpha gh hb", "hb");
-        assert_eq!(run_selection(&mut rig), LIVE);
-        assert_eq!(
-            record(&rig).1,
-            [
-                "drag_clipboard",
-                "clipboard_after_drag",
-                "converted",
-                "replaced_in_live_selection"
-            ]
-        );
-        assert!(checked_field(&mut rig, "alpha gh ри").is_empty());
-        // A second trigger: as many Backspaces as were typed, then the original.
-        assert_eq!(
-            run_selection(&mut rig),
-            ["type 2 hb", "select 1", "release"]
-        );
-        record(&rig);
-        // And another word of the same input, whose text stands twice.
-        rig.engine.layouts.current.store(EN.0, Ordering::Release);
-        on_screen(&rig, &["gh gh hb"]);
-        drag_again(&mut rig, "gh");
-        assert_eq!(
-            run_selection(&mut rig),
-            ["type 1 пр", "select 2", "release"]
-        );
-        record(&rig);
-        assert!(checked_field(&mut rig, "gh пр hb").is_empty());
-        // Cyrillic, in the second row of a wrapped input.
-        let mut rig = live("gh\n  пр ри", "пр");
+    fn the_removal_of_the_selection_is_seen_before_the_text_is_typed() {
+        for (field, copied, after, typed, rule) in [
+            ("x gh y", "gh", "x  y", "type 0 пр", REPLACED_LIVE),
+            // The drag took the blank behind the word.
+            ("x gh y", "gh", "x y", "type 0 пр ", WITH_BLANK),
+            // A blank before the word is in the copy.
+            ("x gh y", " gh", "x y", "type 0  пр", REPLACED_LIVE),
+            // The end of the input, where a blank does not show.
+            ("x gh", "gh", "x", "type 0 пр", REPLACED_LIVE),
+            // The word stands twice.
+            ("gh x gh", "gh", "gh x", "type 0 пр", REPLACED_LIVE),
+            // Two and three rows; the rows below may move up.
+            (
+                "x gh yy\n  zz",
+                "gh",
+                "x  yy\n  zz",
+                "type 0 пр",
+                REPLACED_LIVE,
+            ),
+            (
+                "one two\n  gh four\n  five",
+                "gh",
+                "one two\n   four\n  five",
+                "type 0 пр",
+                REPLACED_LIVE,
+            ),
+            (
+                "x gh yy\n  zz bb",
+                "gh",
+                "x yy zz\n  bb",
+                "type 0 пр ",
+                WITH_BLANK,
+            ),
+        ] {
+            let mut rig = live(field, copied);
+            assert_eq!(
+                leaves(&mut rig, &[after]),
+                (replacing(typed), rule),
+                "{field:?} {after:?}"
+            );
+        }
+        // Drawn late: the second, new read shows it.
+        let mut rig = live("x gh y", "gh");
+        assert_eq!(leaves(&mut rig, &["x gh y", "x  y"]).1, REPLACED_LIVE);
+        // Cyrillic.
+        let mut rig = live("x пр y", "пр");
         rig.engine.layouts.current.store(RU.0, Ordering::Release);
         assert_eq!(
-            run_selection(&mut rig),
-            ["type 1 gh", "select 1", "release"]
+            leaves(&mut rig, &["x  y"]).0,
+            ["type 1 ", "type 0 gh", "LineEnd", "select 1", "release"]
         );
-        record(&rig);
-        assert!(checked_field(&mut rig, "gh\n  gh ри").is_empty());
+    }
+
+    #[test]
+    fn a_backspace_that_removed_something_else_is_made_good() {
+        // Dragged in the output, or nothing selected any more: the last character went.
+        let mut rig = live("x gh y", "gh");
+        assert_eq!(
+            leaves(&mut rig, &["x gh"]),
+            (
+                acts(&["type 1 ", "type 0 y", "beep", "release"]),
+                "live_selection_not_in_prompt_last_character_restored"
+            )
+        );
+        // The drag is used up: nothing more is erased.
+        assert!(
+            !run_selection(&mut rig)
+                .iter()
+                .any(|a| a.starts_with("type"))
+        );
+        // Nothing that shows was removed: a blank at the end.
+        let mut rig = live("x gh y", "gh");
+        assert_eq!(
+            leaves(&mut rig, &["x gh y"]),
+            (
+                acts(&["type 1 ", "type 0  ", "beep", "release"]),
+                "live_selection_removed_nothing_visible_blank_restored"
+            )
+        );
+        assert!(!rig.shared().live_off());
+    }
+
+    #[test]
+    fn what_is_not_recognised_twice_in_a_row_switches_the_method_off() {
+        let nothing_typed = acts(&["type 1 ", "beep", "release"]);
+        let mut rig = live("x gh y", "gh");
+        assert_eq!(
+            leaves(&mut rig, &["else"]),
+            (nothing_typed.clone(), DIFFERS)
+        );
+        // A recognised result in between starts the count again.
+        drag_again(&mut rig, "x gh y", "gh");
+        assert_eq!(leaves(&mut rig, &["x  y"]).1, REPLACED_LIVE);
+        rig.engine.layouts.current.store(EN.0, Ordering::Release);
+        drag_again(&mut rig, "x gh y", "gh");
+        assert_eq!(leaves(&mut rig, &["x g y"]).1, DIFFERS);
+        // The field is covered or gone: the same.
+        drag_again(&mut rig, "x gh y", "gh");
+        rig.worker.screen.texts.lock().unwrap().clear();
+        assert_eq!(run_selection(&mut rig), ["type 1 ", "beep", "release"]);
+        assert_eq!(record(&rig).1[3], DISABLED);
+        drag_again(&mut rig, "x gh y", "gh");
+        assert_eq!(
+            leaves(&mut rig, &["x  y"]),
+            (acts(&["beep", "release"]), DISABLED)
+        );
     }
 
     #[test]
@@ -4286,17 +4462,21 @@ mod tests {
             }),
         ];
         for (name, happens) in cases {
-            let mut rig = live("gh hb", "hb");
+            let mut rig = live("x gh y", "gh");
             happens(&mut rig);
-            assert_eq!(run_selection(&mut rig), LIVE, "{name}");
+            assert_eq!(leaves(&mut rig, &["x  y"]).1, REPLACED_LIVE, "{name}");
         }
     }
 
     #[test]
     fn what_ends_the_selection_gives_the_sound() {
         type Happens = fn(&mut Rig);
-        let cases: [(&str, Happens); 8] = [
+        let cases: [(&str, Happens); 9] = [
             ("Cmd+C", |rig| key_event(rig, 8, KeyClass::Copy)),
+            ("two Esc", |rig| {
+                key_event(rig, ESCAPE_CODE, KeyClass::Reset);
+                key_event(rig, ESCAPE_CODE, KeyClass::Reset);
+            }),
             ("an arrow", |rig| key_event(rig, 123, KeyClass::Unseen)),
             ("Ctrl+E", |rig| key_event(rig, 14, KeyClass::Unseen)),
             ("Ctrl+W", |rig| key_event(rig, 13, KeyClass::Reset)),
@@ -4314,20 +4494,13 @@ mod tests {
             }),
         ];
         for (name, happens) in cases {
-            // With and without keys remembered.
-            for typed in [false, true] {
-                let mut rig = Rig::new();
-                front(&rig, GHOSTTY);
-                at_field(&rig, 7);
-                on_screen(&rig, &["gh hb"]);
-                if typed {
-                    rig.typed(&[5, 4, SPACE, 4, 11]);
-                }
-                drag_again(&mut rig, "hb");
-                happens(&mut rig);
-                sound(&mut rig, "live_selection_ended_by_key_or_click");
-                assert!(!rig.shared().line().ended, "{name}: one sound");
-            }
+            let mut rig = live("x gh y", "gh");
+            happens(&mut rig);
+            assert_eq!(
+                leaves(&mut rig, &["x  y"]),
+                (acts(&["beep", "release"]), ENDED),
+                "{name}"
+            );
         }
         // Typing ends it too; the typed word is then converted as usual.
         let mut rig = live("gh hbg", "hb");
@@ -4338,13 +4511,15 @@ mod tests {
     }
 
     #[test]
-    fn a_live_selection_that_cannot_be_trusted_gives_the_sound() {
+    fn a_live_selection_that_cannot_be_trusted_sends_nothing() {
         for (field, copied, rule) in [
             ("gh hb", "hb\ngh", "drag_selection_several_lines"),
             ("gh hb", "h", "drag_selection_too_short"),
             ("gh hb", "bb", "live_selection_text_not_in_prompt"),
             // Across two rows.
             ("gh h\n  b", "hb", "live_selection_text_not_in_prompt"),
+            // Removing " b" and removing the last character look the same.
+            ("gh b", " b", "live_selection_result_could_not_be_told"),
         ] {
             let mut rig = live(field, copied);
             sound(&mut rig, rule);
@@ -4360,75 +4535,170 @@ mod tests {
         let mut rig = live("gh hb", "hb");
         rig.shared().line().dragged_in = None;
         sound(&mut rig, "live_selection_in_another_field");
-        // The screen is not new enough.
-        let mut rig = live("gh hb", "hb");
-        rig.worker.screen_settle = Duration::from_secs(60);
-        rig.shared().line().changed = Some(Instant::now());
-        sound(&mut rig, "screen_text_not_fresh_in_time");
-    }
-
-    #[test]
-    fn the_field_is_read_again_after_a_live_replacement() {
-        let replaced = |rig: &mut Rig| {
-            assert_eq!(run_selection(rig), LIVE);
-            record(rig);
-        };
-        let blank = "live_selection_blank_after_text_removed";
-        let differs = "live_selection_result_differs_method_switched_off";
-        // The drag took the blank behind the word too.
-        let mut rig = live("gh hb gh", "hb");
-        replaced(&mut rig);
-        assert_eq!(checked_field(&mut rig, "gh ригh"), [differs]);
-        let mut rig = live("gh hb gh", "hb");
-        replaced(&mut rig);
-        assert_eq!(checked_field(&mut rig, "gh риgh"), [blank]);
-        assert!(!rig.shared().live_off.load(Ordering::Acquire));
-        // No live selection after all: one character went, the text came at the end. Nothing
-        // changed at all is as wrong.
-        for field in ["gh hb gри", "gh hb gh", "Try something"] {
-            let mut rig = live("gh hb gh", "hb");
-            replaced(&mut rig);
-            assert_eq!(checked_field(&mut rig, field), [differs], "{field}");
-            // From now on only the sound.
-            rig.engine.layouts.current.store(EN.0, Ordering::Release);
-            on_screen(&rig, &["gh hb"]);
-            drag_again(&mut rig, "hb");
-            sound(&mut rig, "live_selection_switched_off_after_failed_check");
-        }
-        // After a key or a click, or in another element, the field says nothing.
-        type Happens = fn(&mut Rig);
-        let spoils: [Happens; 3] = [|rig| rig.typed(&[5]), click, |rig| at_field(rig, 8)];
-        for spoil in spoils {
-            let mut rig = live("gh hb", "hb");
-            replaced(&mut rig);
-            spoil(&mut rig);
-            assert!(checked_field(&mut rig, "other").is_empty());
-            assert!(!rig.shared().live_off.load(Ordering::Acquire));
-        }
-        // Drawn late: the second look finds it.
-        let mut rig = live("gh hb", "hb");
-        replaced(&mut rig);
-        thread::sleep(CHECK_MARGIN + Duration::from_millis(10));
+        // Keys are commands there.
+        let mut rig = Rig::new();
+        front(&rig, GHOSTTY);
+        at_field(&rig, 7);
+        let screen = claude_screen("\u{276f}\u{a0}gh hb") + "\n  -- NORMAL --";
+        *rig.worker.screen.texts.lock().unwrap() = [screen].into();
+        dragged(&mut rig);
+        program_copies(&rig, "hb", None);
+        serve(&mut rig);
         assert!(rig.worker.follow_up());
-        assert!(checked_field(&mut rig, "gh ри").is_empty());
+        sound(&mut rig, "live_selection_vim_command_mode");
     }
 
     #[test]
-    fn a_live_replacement_is_turned_back_only_with_nothing_in_between() {
+    fn every_read_of_the_screen_around_the_backspace_is_a_new_one() {
+        let settle = Duration::from_millis(80);
+        let mut rig = Rig::new();
+        rig.worker.screen_settle = settle;
+        front(&rig, GHOSTTY);
+        at_field(&rig, 7);
+        drag_again(&mut rig, "x gh y", "gh");
+        // Drawn late, so there are two reads after the Backspace.
+        assert_eq!(leaves(&mut rig, &["x gh y", "x  y"]).1, REPLACED_LIVE);
+        // Another drag at once, and the turn of the marker.
+        rig.engine.layouts.current.store(EN.0, Ordering::Release);
+        on_screen(&rig, &["x gh y"]);
+        dragged(&mut rig);
+        program_copies(&rig, "gh", None);
+        serve(&mut rig);
+        assert!(rig.worker.follow_up());
+        thread::sleep(settle);
+        rig.worker.follow_up();
+        assert_eq!(leaves(&mut rig, &["x  y"]).1, REPLACED_LIVE);
+        assert_eq!(leaves(&mut rig, &["x пр y."]).1, "-");
+        let reads = rig.worker.screen.reads.lock().unwrap();
+        assert!(reads.len() >= 6, "{}", reads.len());
+        for pair in reads.windows(2) {
+            assert!(pair[1] - pair[0] >= settle, "{:?}", pair[1] - pair[0]);
+        }
+    }
+
+    #[test]
+    fn a_click_during_the_operation_stops_it() {
+        let mut rig = live("x gh y", "gh");
+        on_screen(&rig, &["x  y"]);
+        *rig.worker.screen.click_at_read.lock().unwrap() = Some(rig.engine.shared.clone());
+        sound_after_backspace(&mut rig, "live_selection_interrupted_after_backspace");
+    }
+
+    fn sound_after_backspace(rig: &mut Rig, rule: &str) {
+        assert_eq!(run_selection(rig), ["type 1 ", "beep", "release"]);
+        assert_eq!(record(rig).1[3], rule);
+    }
+
+    #[test]
+    fn a_live_replacement_is_turned_back_from_the_end_of_the_line() {
+        let mut rig = live("x gh y", "gh");
+        leaves(&mut rig, &["x  y"]);
+        let back = |typed: &str, layout: &str, lefts: usize| {
+            let mut all = acts(&["type 0 .", "type 1 "]);
+            all.extend(vec!["Left".to_owned(); lefts]);
+            all.extend(acts(&[typed, "LineEnd", layout, "release"]));
+            all
+        };
+        assert_eq!(
+            leaves(&mut rig, &["x пр y."]).0,
+            back("type 2 gh", "select 1", 2)
+        );
+        // And forth again.
+        assert_eq!(
+            leaves(&mut rig, &["x gh y."]).0,
+            back("type 2 пр", "select 2", 2)
+        );
+        // The blank that went with the word is typed and erased with it.
+        let mut rig = live("x gh y", "gh");
+        leaves(&mut rig, &["x y"]);
+        assert_eq!(
+            leaves(&mut rig, &["x пр y."]).0,
+            back("type 3 gh ", "select 1", 1)
+        );
+        // Blanks at the end, which only the marker shows.
+        let mut rig = live("x gh", "gh");
+        leaves(&mut rig, &["x"]);
+        assert_eq!(
+            leaves(&mut rig, &["x пр  ."]).0,
+            back("type 2 gh", "select 1", 2)
+        );
+        // Over rows: a break is one step.
+        let mut rig = live("x gh yy\n  zz", "gh");
+        leaves(&mut rig, &["x  yy\n  zz"]);
+        assert_eq!(
+            leaves(&mut rig, &["x пр yy\n  zz."]).0,
+            back("type 2 gh", "select 1", 6)
+        );
+    }
+
+    #[test]
+    fn a_live_replacement_is_not_turned_back_where_something_differs() {
+        let replaced = || {
+            let mut rig = live("x gh y", "gh");
+            leaves(&mut rig, &["x  y"]);
+            rig
+        };
+        // Other text, or the marker not at the end.
+        for screen in ["x other y.", "x пр y", "x . пр y"] {
+            let mut rig = replaced();
+            assert_eq!(
+                leaves(&mut rig, &[screen]),
+                (
+                    acts(&["type 0 .", "type 1 ", "beep", "release"]),
+                    UNVERIFIED
+                ),
+                "{screen}"
+            );
+        }
+        // No field: it is not known where the marker went.
+        let mut rig = replaced();
+        rig.worker.screen.texts.lock().unwrap().clear();
+        assert_eq!(run_selection(&mut rig), ["type 0 .", "beep", "release"]);
+        record(&rig);
+        // Another element: nothing at all.
+        let mut rig = replaced();
+        at_field(&rig, 8);
+        sound(&mut rig, UNVERIFIED);
+        // A key or a click since: it is no longer the unit to turn back.
         type Happens = fn(&mut Rig);
-        let spoils: [Happens; 4] = [
+        let spoils: [Happens; 3] = [
             |rig| key_event(rig, 8, KeyClass::Copy),
             |rig| key_event(rig, 123, KeyClass::Unseen),
             click,
-            |rig| at_field(rig, 8),
         ];
         for spoil in spoils {
-            let mut rig = live("gh hb", "hb");
-            assert_eq!(run_selection(&mut rig), LIVE);
-            record(&rig);
+            let mut rig = replaced();
             spoil(&mut rig);
             let done = run_selection(&mut rig);
             assert!(!done.iter().any(|act| act.starts_with("type")), "{done:?}");
+        }
+    }
+
+    /// A drag on a known line followed by Cmd+C: Ctrl+E and the typed line, if the field on
+    /// the screen agrees with it.
+    #[test]
+    fn where_the_live_method_does_not_apply_a_known_line_is_used() {
+        for (field, expected, rule) in [
+            ("gh hbgh", &REPLACED[..], "-"),
+            (
+                "gh hbgh /tmp/a",
+                &["beep", "release"][..],
+                "screen_text_does_not_end_with_typed_keys",
+            ),
+            (
+                "hb gh hbgh",
+                &["beep", "release"][..],
+                "terminal_text_found_more_than_once",
+            ),
+        ] {
+            let mut rig = prompt(GHOSTTY);
+            at_field(&rig, 7);
+            drag_again(&mut rig, field, "hb");
+            key_event(&mut rig, 8, KeyClass::Copy);
+            serve(&mut rig);
+            program_copies(&rig, "hb", None);
+            assert_eq!(run_selection(&mut rig), expected, "{field}");
+            assert_eq!(record(&rig).1[3], rule, "{field}");
         }
     }
 
@@ -4460,13 +4730,14 @@ mod tests {
         ];
         let mut erasing = 0;
         for (index, happens) in after_the_drag.iter().enumerate() {
-            for field in [None, Some("gh hb"), Some("something else")] {
+            for field in [None, Some("gh hbgh"), Some("something else")] {
                 let mut rig = prompt(GHOSTTY);
                 at_field(&rig, 7);
-                if let Some(field) = field {
-                    on_screen(&rig, &[field]);
+                drag_again(&mut rig, field.unwrap_or_default(), "hb");
+                if field.is_none() {
+                    rig.worker.screen.texts.lock().unwrap().clear();
+                    rig.shared().line().before = Before::Read(None);
                 }
-                drag_again(&mut rig, "hb");
                 happens(&mut rig);
                 assert!(rig.trigger());
                 let done = rig.work();
@@ -4474,7 +4745,7 @@ mod tests {
                     continue;
                 };
                 erasing += 1;
-                let live = field == Some("gh hb") && first == "type 1 ри";
+                let live = field == Some("gh hbgh") && first == "type 1 ";
                 assert!(live || done[0] == "LineEnd", "{index} {field:?} {done:?}");
             }
         }
@@ -4493,13 +4764,20 @@ mod tests {
         assert_eq!(run_selection(&mut rig), REPLACED);
     }
 
+    /// Keys typed while the operation runs are held, and re-posted once it is done: they go
+    /// to the end of the line, and end the turning back.
     #[test]
-    fn a_live_replacement_waits_for_two_equal_reads_of_the_field() {
-        let mut rig = live("gh", "hb");
-        on_screen(&rig, &["gh", "gh h", "gh hb", "gh hb"]);
-        assert_eq!(run_selection(&mut rig), LIVE);
-        let mut rig = live("gh hb", "hb");
-        rig.worker.screen.flicker.store(true, Ordering::Release);
-        sound(&mut rig, "screen_text_not_fresh_in_time");
+    fn keys_held_during_a_live_replacement_follow_it() {
+        let mut rig = live("x gh y", "gh");
+        assert_eq!(
+            leaves(&mut rig, &["x  y"]).0.last().map(String::as_str),
+            Some("release")
+        );
+        // What was before them is not kept: a word starts after the space.
+        assert!(!rig.key(SPACE, true));
+        assert!(!rig.key(5, true));
+        assert!(rig.trigger());
+        assert_eq!(rig.work()[0], "type 1 g");
+        assert_eq!(record(&rig).1[0], "last_word");
     }
 }

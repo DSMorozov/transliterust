@@ -217,6 +217,8 @@ pub enum Chord {
     Paste,
     /// Ctrl+E.
     LineEnd,
+    /// The Left arrow.
+    Left,
 }
 
 /// What to do on a trigger.

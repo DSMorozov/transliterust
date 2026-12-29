@@ -28,6 +28,7 @@ const BACKSPACE_CODE: u16 = 51;
 const C_CODE: u16 = 8;
 const V_CODE: u16 = 9;
 const E_CODE: u16 = 14;
+const LEFT_CODE: u16 = 123;
 
 /// One event of our own: a key going down or up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +64,7 @@ fn chord_posts(chord: Chord) -> [Post; 2] {
         Chord::Copy => (C_CODE, CGEventFlags::MaskCommand),
         Chord::Paste => (V_CODE, CGEventFlags::MaskCommand),
         Chord::LineEnd => (E_CODE, CGEventFlags::MaskControl),
+        Chord::Left => (LEFT_CODE, CGEventFlags(0)),
     };
     press(code, None, flags)
 }
