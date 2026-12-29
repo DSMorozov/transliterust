@@ -57,6 +57,8 @@ const FOLLOW_STEP: Duration = Duration::from_millis(10);
 /// Text read after a terminal selection; more than the longest typed line.
 const TERMINAL_SCREEN_UNITS: usize = 600;
 const ESCAPE_CODE: u16 = 53;
+/// How long a confirmation that the settings panel is shown holds; it comes every second.
+const PANEL_FRESH: Duration = Duration::from_secs(3);
 /// Shortest text taken from the clipboard as a selection.
 const MIN_DRAGGED_CHARS: usize = 2;
 /// Time the focused application gets to follow the switch before held keys are re-posted.
@@ -223,7 +225,8 @@ impl std::fmt::Debug for Journal {
 pub struct Shared {
     pub settings: ArcSwap<Settings>,
     pub front: ArcSwap<Front>,
-    pub panel_shown: AtomicBool,
+    /// When the settings panel was last seen shown; see `set_panel_shown`.
+    panel_seen: Mutex<Option<Instant>>,
     pub journal: Journal,
     busy: AtomicBool,
     /// `Line::acts` when the clipboard was last used.
@@ -251,6 +254,25 @@ impl Shared {
 
     fn line(&self) -> MutexGuard<'_, Line> {
         self.line.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Told by the main thread: by the notices of the popover, and by looking at it once a
+    /// second, which keeps the answer fresh.
+    pub fn set_panel_shown(&self, shown: bool) {
+        *self.panel_seen() = shown.then(Instant::now);
+    }
+
+    /// False once nothing has confirmed the panel for `PANEL_FRESH`: a state that stuck must
+    /// not keep Esc from other applications.
+    pub fn panel_shown(&self) -> bool {
+        self.panel_seen()
+            .is_some_and(|seen| seen.elapsed() < PANEL_FRESH)
+    }
+
+    fn panel_seen(&self) -> MutexGuard<'_, Option<Instant>> {
+        self.panel_seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Drops the fields left too long ago.
@@ -385,8 +407,10 @@ impl<L: LayoutProvider> Engine<L> {
         let closes = stroke.code == ESCAPE_CODE
             && !stroke.mods.option
             && !stroke.mods.shift
-            && self.shared.panel_shown.load(Ordering::Acquire);
+            && self.shared.panel_shown();
         if closes {
+            // One Esc per confirmation: if the panel stays open, it is confirmed again.
+            self.shared.set_panel_shown(false);
             (self.close_panel)();
         }
         closes
@@ -471,7 +495,7 @@ impl<L: LayoutProvider> Engine<L> {
             Some(Rule::Replayed)
         } else if !settings.enabled {
             Some(Rule::Disabled)
-        } else if self.shared.panel_shown.load(Ordering::Acquire) {
+        } else if self.shared.panel_shown() {
             Some(Rule::PanelShown)
         } else if settings.excluded_apps.contains(&front.id) {
             Some(Rule::ExcludedApp)
@@ -1842,9 +1866,9 @@ mod tests {
     fn ignored_while_the_panel_is_shown_disabled_or_excluded() {
         let mut rig = Rig::new();
         rig.typed(&[5]);
-        rig.shared().panel_shown.store(true, Ordering::Release);
+        rig.shared().set_panel_shown(true);
         assert!(!rig.trigger());
-        rig.shared().panel_shown.store(false, Ordering::Release);
+        rig.shared().set_panel_shown(false);
 
         rig.shared().settings.store(Arc::new(Settings {
             enabled: false,
@@ -2675,7 +2699,7 @@ mod tests {
             !rig.engine.closes_panel(&key(ESCAPE_CODE, plain)),
             "no panel"
         );
-        rig.shared().panel_shown.store(true, Ordering::Release);
+        rig.shared().set_panel_shown(true);
         assert!(!rig.engine.closes_panel(&key(36, plain)), "another key");
         assert!(!rig.engine.closes_panel(&key(ESCAPE_CODE, option)));
         assert!(rig.engine.closes_panel(&key(ESCAPE_CODE, plain)));
@@ -2775,9 +2799,9 @@ mod tests {
         rig.typed(&[SPACE]);
         ignored(&mut rig, "nothing_remembered");
         rig.typed(&[5]);
-        rig.shared().panel_shown.store(true, Ordering::Release);
+        rig.shared().set_panel_shown(true);
         ignored(&mut rig, "panel_open");
-        rig.shared().panel_shown.store(false, Ordering::Release);
+        rig.shared().set_panel_shown(false);
         for (settings, rule) in [
             (
                 Settings {
@@ -3411,6 +3435,30 @@ mod tests {
         click(&mut rig);
         selected(&rig, "ри");
         assert_eq!(run_selection(&mut rig)[0], "type 4 hbgh");
+    }
+
+    #[test]
+    fn a_panel_state_that_stuck_does_not_keep_esc() {
+        let rig = Rig::new();
+        let esc = InputEvent::Key {
+            stroke: KeyStroke {
+                code: ESCAPE_CODE,
+                mods: Mods::default(),
+                layout: EN,
+            },
+            class: KeyClass::Reset,
+            t_ns: 0,
+        };
+        // One Esc only until the panel is seen again.
+        rig.shared().set_panel_shown(true);
+        assert!(rig.engine.closes_panel(&esc));
+        assert!(!rig.engine.closes_panel(&esc));
+        rig.shared().set_panel_shown(true);
+        assert!(rig.engine.closes_panel(&esc));
+        // Not confirmed for too long.
+        *rig.shared().panel_seen() = Instant::now().checked_sub(PANEL_FRESH);
+        assert!(!rig.shared().panel_shown());
+        assert!(!rig.engine.closes_panel(&esc));
     }
 
     #[test]

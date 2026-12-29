@@ -6,7 +6,6 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::ptr::NonNull;
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -197,6 +196,10 @@ impl App {
             self.shared.forget();
         }
         self.shared.expire();
+        if let Some(menu) = self.menu.get() {
+            // The real state, whatever notices were lost.
+            self.shared.set_panel_shown(menu.is_panel_shown());
+        }
         if self.sync_tap() {
             self.refresh_menu();
         }
@@ -317,7 +320,7 @@ fn watch_panel(app: &Rc<App>) {
     for (name, shown) in names {
         let app = app.clone();
         let block = RcBlock::new(move |_: NonNull<NSNotification>| {
-            app.shared.panel_shown.store(shown, Ordering::Release);
+            app.shared.set_panel_shown(shown);
             if shown {
                 app.shared.forget();
             }
