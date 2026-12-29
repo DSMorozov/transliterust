@@ -54,6 +54,8 @@ pub enum KeyClass {
     Switch,
     /// Cmd+C. It ends the line like `Reset`, except in a terminal, where it changes nothing.
     Copy,
+    /// Ctrl+Space or Ctrl+Option+Space: the system's shortcuts that change the input source.
+    InputSource,
 }
 
 /// Input seen by the event tap. Times are in nanoseconds.

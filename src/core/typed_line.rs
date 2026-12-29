@@ -64,9 +64,18 @@ impl TypedLine {
                     self.restart();
                     self.switched_away = true;
                 }
-                KeyClass::Reset | KeyClass::Copy => self.restart(),
+                // The system takes it to change the input source: a terminal never sees it.
+                KeyClass::InputSource if app == AppKind::Terminal => {}
+                // From here on the line is unknown for this reason, not because of a switch.
+                KeyClass::Reset | KeyClass::Copy | KeyClass::InputSource => {
+                    self.restart();
+                    self.switched_away = false;
+                }
                 KeyClass::NewLine => self.new_line(stroke.code),
-                KeyClass::Unseen => self.lose(),
+                KeyClass::Unseen => {
+                    self.lose();
+                    self.switched_away = false;
+                }
             },
             // A terminal click usually leaves the cursor in place: the keys are kept to
             // locate a selection, but they are no longer part of the last word.
@@ -79,7 +88,11 @@ impl TypedLine {
                 self.boundary = self.keys.len();
                 self.state = EditState::Suspect;
             }
-            InputEvent::MouseDown { .. } | InputEvent::Interrupted => self.restart(),
+            InputEvent::MouseDown { .. } => self.restart(),
+            InputEvent::Interrupted => {
+                self.restart();
+                self.switched_away = false;
+            }
             InputEvent::FocusChanged => {
                 self.restart();
                 self.switched_away = true;
@@ -87,6 +100,7 @@ impl TypedLine {
             InputEvent::MouseEdit { .. } => {
                 self.known_from_start = false;
                 self.enter_seen = false;
+                self.switched_away = false;
             }
             InputEvent::LeftShift { .. }
             | InputEvent::OtherModifier { .. }
@@ -111,6 +125,13 @@ impl TypedLine {
         } else {
             self.enter_seen = true;
         }
+    }
+
+    /// The screen showed that the line ends with the remembered keys: it counts as known.
+    pub fn verified(&mut self) {
+        self.known_from_start = true;
+        self.switched_away = false;
+        self.cursor_unsure = false;
     }
 
     /// Copy of the remembered line.
@@ -528,5 +549,32 @@ mod tests {
         line.on_event(&CLICK, app);
         feed(&mut line, app, &[1]);
         assert!(!line.snapshot().cursor_unsure);
+    }
+
+    #[test]
+    fn the_input_source_shortcut_clears_nothing_in_a_terminal_only() {
+        let source = key(SPACE_CODE, KeyClass::InputSource);
+        for (app, kept) in [(AppKind::Terminal, 2), (AppKind::Ordinary, 0)] {
+            let mut line = typed(&[1, 2]);
+            line.on_event(&source, app);
+            assert_eq!(line.snapshot().keys.len(), kept);
+        }
+    }
+
+    #[test]
+    fn a_later_loss_of_the_line_is_not_blamed_on_the_switch() {
+        let app = AppKind::Terminal;
+        for event in [
+            key(0, KeyClass::Reset),
+            key(123, KeyClass::Unseen),
+            InputEvent::Interrupted,
+            InputEvent::MouseEdit { t_ns: 0 },
+        ] {
+            let mut line = TypedLine::default();
+            line.on_event(&InputEvent::FocusChanged, app);
+            assert!(line.snapshot().switched_away);
+            line.on_event(&event, app);
+            assert!(!line.snapshot().switched_away, "{event:?}");
+        }
     }
 }

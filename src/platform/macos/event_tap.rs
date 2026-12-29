@@ -857,6 +857,13 @@ fn classify(key: &UserKey, text: &[u16], expected: Option<char>, replayed: bool)
         if has(key, CGEventFlags::MaskCommand) && SWITCH_CODES.contains(&key.code) {
             return KeyClass::Switch;
         }
+        if key.code == SPACE_CODE
+            && has(key, CGEventFlags::MaskControl)
+            && !has(key, CGEventFlags::MaskCommand)
+            && !has(key, CGEventFlags::MaskShift)
+        {
+            return KeyClass::InputSource;
+        }
         let moves = has(key, CGEventFlags::MaskControl) && CONTROL_CURSOR_CODES.contains(&key.code);
         let edits = has(key, CGEventFlags::MaskCommand) && EDIT_CODES.contains(&key.code);
         let copies = has(key, CGEventFlags::MaskCommand)
@@ -1137,6 +1144,17 @@ mod tests {
         for code in SWITCH_CODES {
             assert_eq!(class(code, CGEventFlags::MaskCommand, ""), KeyClass::Switch);
         }
+        // Ctrl+Space and Ctrl+Option+Space change the input source.
+        for flags in [
+            CGEventFlags::MaskControl,
+            CGEventFlags(CGEventFlags::MaskControl.0 | CGEventFlags::MaskAlternate.0),
+        ] {
+            assert_eq!(class(SPACE_CODE, flags, " "), KeyClass::InputSource);
+        }
+        assert_eq!(
+            class(SPACE_CODE, CGEventFlags::MaskShift, " "),
+            KeyClass::Space
+        );
         // Paste, undo, cut and the Control cursor keys leave the cursor beside other text.
         for code in EDIT_CODES {
             assert_eq!(
