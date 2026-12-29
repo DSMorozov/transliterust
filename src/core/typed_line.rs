@@ -81,9 +81,11 @@ impl TypedLine {
         // Erasing across a boundary means the cursor position is not known well enough
         // to keep the older keys.
         if self.keys.len() == self.boundary {
-            self.clear();
-        } else {
-            self.keys.pop();
+            self.lose();
+        } else if self.keys.pop().is_some_and(|key| key.code == SPACE_CODE) && self.keys.is_empty()
+        {
+            // What stands before that space was never seen.
+            self.lose();
         }
         self.state = EditState::Typed;
     }
@@ -207,6 +209,21 @@ mod tests {
         assert_eq!(s.state, EditState::Typed);
         assert!(s.keys.is_empty());
         assert_eq!(s.boundary, 0);
+    }
+
+    #[test]
+    fn after_erasing_past_the_remembered_keys_the_word_start_is_unknown() {
+        for codes_typed in [&[][..], &[SPACE_CODE]] {
+            let mut line = typed(codes_typed);
+            backspace(&mut line);
+            feed(&mut line, AppKind::Ordinary, &[1, 2]);
+            assert!(line.snapshot().keys.is_empty(), "{codes_typed:?}");
+        }
+        // Erasing a word completely and typing it again is not affected.
+        let mut line = typed(&[1]);
+        backspace(&mut line);
+        feed(&mut line, AppKind::Ordinary, &[2]);
+        assert_eq!(codes(&line.snapshot().keys), [2]);
     }
 
     #[test]

@@ -79,6 +79,8 @@ pub enum AppKind {
     Ordinary,
     Terminal,
     Browser,
+    /// Built on web technology: what Accessibility reports is often empty.
+    WebBased,
     /// Editors where Cmd+C with no selection copies the whole line.
     LineCopyEditor,
 }
@@ -191,6 +193,8 @@ pub struct Status {
     pub secure_input: bool,
     /// Names of the two layouts in use.
     pub pair: Option<(String, String)>,
+    /// Names of the enabled layouts outside the pair: words typed in them are not converted.
+    pub ignored: Vec<String>,
     pub login_item: bool,
 }
 

@@ -172,6 +172,7 @@ impl AppControl for App {
                 .layouts
                 .pair()
                 .map(|pair| (pair.first.name, pair.second.name)),
+            ignored: self.layouts.ignored(),
             login_item: autostart::is_login_item(),
         }
     }

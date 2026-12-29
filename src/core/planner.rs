@@ -18,7 +18,10 @@ pub fn plan(line: &LineSnapshot, _app: AppKind, selection: Probe, pair: &LayoutP
 /// Terminals and code editors do not correct typed text, and what they report through
 /// Accessibility is not the line being typed.
 pub fn reads_screen(app: AppKind) -> bool {
-    matches!(app, AppKind::Ordinary | AppKind::Browser)
+    matches!(
+        app,
+        AppKind::Ordinary | AppKind::Browser | AppKind::WebBased
+    )
 }
 
 /// Adjusts a plan of the last word to what the application reports at the cursor. The
@@ -54,9 +57,12 @@ pub fn check_screen(
                 (true, _) => return Plan::Nothing,
             }
         }
-        // Text is corrected when a word is finished, so an unchecked word with a space
-        // after it is not safe to erase.
-        None if at.selected || word.last().is_some_and(|k| k.code == SPACE_CODE) => {
+        // Text is corrected when a word is finished, so in a native application an
+        // unchecked word with a space after it is not safe to erase. Browsers and
+        // web-based applications often report nothing at all.
+        None if at.selected
+            || (app == AppKind::Ordinary && word.last().is_some_and(|k| k.code == SPACE_CODE)) =>
+        {
             return Plan::Nothing;
         }
         None => 0,
@@ -68,10 +74,21 @@ pub fn check_screen(
     }
 }
 
-/// Capitalisation does not change the length, and web pages show some spaces as no-break
-/// spaces.
+/// Removes the differences that do not change the number of characters: capitalisation,
+/// no-break spaces of web pages, typographic quotes and a hyphen turned into a dash.
+/// Substitutions that change the length (two hyphens to a dash, three dots to an ellipsis)
+/// still do not match.
 fn comparable(text: &str) -> String {
-    text.replace('\u{a0}', " ").to_lowercase()
+    text.chars()
+        .map(|c| match c {
+            '\u{a0}' => ' ',
+            '‘' | '’' | '‚' | '‛' | '‹' | '›' => '\'',
+            '“' | '”' | '„' | '‟' | '«' | '»' => '"',
+            '‐' | '‑' | '‒' | '–' | '—' | '−' => '-',
+            other => other,
+        })
+        .collect::<String>()
+        .to_lowercase()
 }
 
 /// Erases the last word and types the same keys in the other layout of the pair.
@@ -199,7 +216,8 @@ mod tests {
     #[test]
     fn text_changed_by_the_application_is_not_erased() {
         let codes = [5, 4, SPACE_CODE];
-        for app in [AppKind::Ordinary, AppKind::Browser] {
+        {
+            let app = AppKind::Ordinary;
             assert_eq!(checked(&codes, app, &at(Some("gh "), false)), Some(3));
             assert_eq!(checked(&codes, app, &at(Some("Gh\u{a0}"), false)), Some(3));
             assert_eq!(checked(&codes, app, &at(Some("ay!"), false)), None);
@@ -209,6 +227,57 @@ mod tests {
                 assert_eq!(checked(&codes, app, &unknown), None);
                 assert_eq!(checked(&[5, 4], app, &unknown), Some(2));
             }
+        }
+    }
+
+    #[test]
+    fn typographic_quotes_and_dashes_of_the_same_length_match() {
+        use crate::core::layout_map::fixtures;
+        let pair = fixtures::pair();
+        // The key of the Russian "э" (39) and N, J; then the hyphen key (27).
+        let shift = Mods {
+            shift: true,
+            ..Mods::default()
+        };
+        let plain = Mods::default();
+        let checked = |keys: &[(u16, Mods)], before: &str| {
+            let line = LineSnapshot {
+                state: EditState::Typed,
+                keys: keys
+                    .iter()
+                    .map(|&(code, mods)| KeyStroke {
+                        code,
+                        mods,
+                        layout: fixtures::ABC,
+                    })
+                    .collect(),
+                boundary: 0,
+            };
+            let planned = plan(&line, AppKind::Ordinary, Probe::NotAsked, &pair);
+            let shown = at(Some(before), false);
+            check_screen(planned, &line, AppKind::Ordinary, &shown, &pair) != Plan::Nothing
+        };
+        let word = [(39, plain), (45, plain), (38, plain)];
+        assert!(checked(&word, "‘nj"));
+        assert!(checked(&word, "’nj"));
+        let quoted = [(39, shift), (45, plain), (38, plain)];
+        for before in ["“nj", "”nj", "«nj", "„nj"] {
+            assert!(checked(&quoted, before), "{before}");
+        }
+        assert!(checked(&[(27, plain)], "–"));
+        assert!(!checked(&[(27, plain), (27, plain)], " —"));
+        assert!(!checked(&[(47, plain), (47, plain), (47, plain)], "  …"));
+    }
+
+    #[test]
+    fn browsers_and_web_based_applications_may_report_nothing() {
+        let codes = [5, 4, SPACE_CODE];
+        for app in [AppKind::Browser, AppKind::WebBased] {
+            for unknown in [at(None, false), at(Some(""), false)] {
+                assert_eq!(checked(&codes, app, &unknown), Some(3), "{app:?}");
+            }
+            assert_eq!(checked(&codes, app, &at(Some("ay!"), false)), None);
+            assert_eq!(checked(&codes, app, &at(None, true)), None);
         }
     }
 

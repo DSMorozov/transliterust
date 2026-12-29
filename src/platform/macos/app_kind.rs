@@ -56,6 +56,8 @@ pub fn classify(bundle_id: &str) -> AppKind {
         AppKind::Browser
     } else if LINE_COPY_EDITORS.contains(&bundle_id) || bundle_id.starts_with(JETBRAINS) {
         AppKind::LineCopyEditor
+    } else if WEB_BASED.contains(&bundle_id) {
+        AppKind::WebBased
     } else {
         AppKind::Ordinary
     }
@@ -64,7 +66,10 @@ pub fn classify(bundle_id: &str) -> AppKind {
 /// Whether an empty Accessibility answer from this application means "nothing selected".
 /// If not, the caller has to ask through the clipboard as well.
 pub fn trusts_empty_selection(bundle_id: &str) -> bool {
-    classify(bundle_id) != AppKind::LineCopyEditor && !WEB_BASED.contains(&bundle_id)
+    !matches!(
+        classify(bundle_id),
+        AppKind::LineCopyEditor | AppKind::WebBased
+    )
 }
 
 #[cfg(test)]
@@ -84,6 +89,7 @@ mod tests {
         assert_eq!(classify("com.google.Chrome"), AppKind::Browser);
         assert_eq!(classify("com.jetbrains.intellij"), AppKind::LineCopyEditor);
         assert_eq!(classify("com.apple.TextEdit"), AppKind::Ordinary);
+        assert_eq!(classify("com.microsoft.teams2"), AppKind::WebBased);
         assert_eq!(classify(""), AppKind::Ordinary);
     }
 

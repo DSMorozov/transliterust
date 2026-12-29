@@ -15,6 +15,7 @@ use objc2_core_graphics::{
 
 use crate::core::types::{Chord, OutChar};
 use crate::platform::Injector;
+use crate::platform::macos::event_tap::MAX_TEXT_UNITS;
 
 /// Marker of the keys that replace text: the tap passes them through and ignores them.
 pub const OWN_MARK: i64 = 0x5452_5301;
@@ -100,13 +101,13 @@ fn post_own(posts: &[Post]) {
 /// The string of a key event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Text {
-    units: [u16; 8],
+    units: [u16; MAX_TEXT_UNITS],
     length: u8,
 }
 
 impl Text {
     pub(crate) fn new(text: &[u16]) -> Self {
-        let mut units = [0; 8];
+        let mut units = [0; MAX_TEXT_UNITS];
         let length = text.len().min(units.len());
         units[..length].copy_from_slice(&text[..length]);
         Self {
@@ -294,11 +295,11 @@ mod tests {
             flags: CGEventFlags(0),
             autorepeat: 0,
             t_ns: 1,
-            foreign: Some(Text::new(&['ж' as u16])),
+            foreign: Some(Text::new(&"жжжжж".encode_utf16().collect::<Vec<_>>())),
         };
         let event = key.rebuild(source.as_deref()).expect("event");
         assert_eq!(marker(&event), REPLAY_TEXT_MARK);
-        assert_eq!(text(&event), "ж");
+        assert_eq!(text(&event), "жжжжж");
     }
 
     #[test]

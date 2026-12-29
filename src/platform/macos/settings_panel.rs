@@ -62,6 +62,9 @@ fn status_text(status: &Status, section: &str) -> String {
         Some((first, second)) => format!("Layouts: {first} - {second}"),
         None => "Layouts: no suitable pair".into(),
     });
+    if !status.ignored.is_empty() {
+        lines.push(format!("Not converted: {}", status.ignored.join(", ")));
+    }
     lines.join("\n")
 }
 
@@ -523,6 +526,15 @@ mod tests {
             "Accessibility: not granted. Add transliterust and allow full access.\n\
              Paused: secure input\nLayouts: no suitable pair"
         );
+    }
+
+    #[test]
+    fn layouts_outside_the_pair_are_named() {
+        let status = Status {
+            ignored: vec!["U.S.".into()],
+            ..Status::default()
+        };
+        assert!(status_text(&status, "Accessibility").ends_with("Not converted: U.S."));
     }
 
     #[test]

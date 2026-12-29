@@ -28,6 +28,8 @@ struct Cache {
     /// handle keeps its meaning when the list of layouts changes.
     ids: Vec<String>,
     pair: Option<LayoutPair>,
+    /// Names of the enabled layouts outside the pair.
+    ignored: Vec<String>,
 }
 
 impl Cache {
@@ -90,14 +92,28 @@ impl MacLayouts {
         let mut cache = Cache {
             ids: self.shared.cache.load().ids.clone(),
             pair: None,
+            ignored: Vec::new(),
         };
         let maps = enabled_layouts(mtm, &mut cache);
+        let names: Vec<(LayoutId, String)> = maps.iter().map(|m| (m.id, m.name.clone())).collect();
         cache.pair = select_pair(maps, preferred);
+        if let Some(pair) = &cache.pair {
+            cache.ignored = names
+                .into_iter()
+                .filter(|(id, _)| pair.get(*id).is_none())
+                .map(|(_, name)| name)
+                .collect();
+        }
         if cache.pair.is_none() {
             log::warn!("no pair of layouts among the enabled ones");
         }
         self.shared.cache.store(Arc::new(cache));
         self.shared.refresh_current(mtm);
+    }
+
+    /// Names of the enabled layouts whose words are not converted.
+    pub fn ignored(&self) -> Vec<String> {
+        self.shared.cache.load().ignored.clone()
     }
 
     /// Re-reads the current layout; call when the system reports that it changed.
@@ -125,6 +141,11 @@ impl LayoutProvider for MacLayouts {
             .pair
             .as_ref()
             .is_some_and(|pair| pair.get(id).is_some())
+    }
+
+    fn other(&self, id: LayoutId) -> Option<LayoutId> {
+        let cache = self.shared.cache.load();
+        cache.pair.as_ref()?.other(id).map(|map| map.id)
     }
 
     fn char_for(&self, stroke: &KeyStroke) -> Option<char> {

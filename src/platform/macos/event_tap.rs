@@ -43,6 +43,14 @@ const LEFT_SHIFT_CODE: u16 = 56;
 const BACKSPACE_CODE: u16 = 51;
 /// Highest key code of the keys that type characters (the layout tables end there).
 const LAST_CHARACTER_CODE: u16 = 94;
+/// F17 to F20: no layout gives them a character. Often bound to switching layouts.
+const IDLE_CODES: [u16; 4] = [64, 79, 80, 90];
+/// A, B, E, F, H, N, P: with Control they move the cursor or erase beside it.
+const CONTROL_CURSOR_CODES: [u16; 7] = [0, 11, 14, 3, 4, 45, 35];
+/// Z, X, V: with Command they leave the cursor at the end of text that was not typed.
+const EDIT_CODES: [u16; 3] = [6, 7, 9];
+/// Longest string of an event that is kept, in UTF-16 units.
+pub(crate) const MAX_TEXT_UNITS: usize = 64;
 /// Keys that move the cursor or erase after it: Home, Page Up, forward delete, End, Page
 /// Down and the arrows.
 const CURSOR_CODES: [u16; 9] = [115, 116, 117, 119, 121, 123, 124, 125, 126];
@@ -57,6 +65,9 @@ const DEVICE_RIGHT_SHIFT: u64 = 0x4;
 pub trait TapHandler: Send + 'static {
     /// Layout in which the current key is typed.
     fn current_layout(&mut self) -> LayoutId;
+
+    /// The other layout of the pair; `None` if `id` is not in it.
+    fn other_layout(&mut self, id: LayoutId) -> Option<LayoutId>;
 
     /// What the key gives in its layout; `None` for a dead key or an unknown layout.
     fn key_char(&mut self, stroke: &KeyStroke) -> Option<char>;
@@ -201,11 +212,22 @@ impl Core {
         text: &[u16],
         now: Instant,
     ) -> (Verdict, Option<u64>) {
-        let layout = self.handler.current_layout();
-        let expected = match key.kind {
+        let mut layout = self.handler.current_layout();
+        let mut expected = match key.kind {
             CGEventType::KeyDown => self.handler.key_char(&stroke_of(&key, layout)),
             _ => None,
         };
+        // Around a switch of layout the string of a key may still, or already, be that of
+        // the other layout of the pair: it is then the user's key, typed in that layout.
+        if let Some(typed) = printable(text)
+            && expected != Some(typed)
+            && !is_shortcut(&key)
+            && let Some(other) = self.handler.other_layout(layout)
+            && self.handler.key_char(&stroke_of(&key, other)) == Some(typed)
+        {
+            layout = other;
+            expected = Some(typed);
+        }
         if !replayed && is_foreign(&key, text, expected) {
             key.foreign = Some(Text::new(text));
         }
@@ -392,7 +414,7 @@ impl Context {
             return true;
         }
         let mut key = UserKey::read(kind, event);
-        let mut units = [0u16; 8];
+        let mut units = [0u16; MAX_TEXT_UNITS];
         let mut length = 0;
         if kind == CGEventType::KeyDown {
             // SAFETY: the buffer holds `units.len()` units and both pointers are valid.
@@ -405,7 +427,7 @@ impl Context {
                 );
             }
         }
-        let text = units.get(..length as usize).unwrap_or_default();
+        let text = &units[..(length as usize).min(units.len())];
         if marker == REPLAY_TEXT_MARK {
             key.foreign = Some(Text::new(text));
         }
@@ -649,12 +671,18 @@ fn printable(text: &[u16]) -> Option<char> {
     }
 }
 
-/// A key going down with a string that its layout does not give.
+fn has_control(text: &[u16]) -> bool {
+    char::decode_utf16(text.iter().copied()).any(|c| c.is_ok_and(char::is_control))
+}
+
+/// A key going down with a string that its layouts do not give: another character, or
+/// several of them.
 fn is_foreign(key: &UserKey, text: &[u16], expected: Option<char>) -> bool {
     key.kind == CGEventType::KeyDown
         && !is_shortcut(key)
-        && key.code <= LAST_CHARACTER_CODE
-        && printable(text).is_some_and(|c| expected != Some(c))
+        && !text.is_empty()
+        && !has_control(text)
+        && printable(text).is_none_or(|c| expected != Some(c))
 }
 
 /// The input event of a key event; `None` for a key going up. `expected` is what the key
@@ -685,6 +713,10 @@ fn translate(
     if key.kind != CGEventType::KeyDown {
         return None;
     }
+    if IDLE_CODES.contains(&key.code) && !is_shortcut(key) && (text.is_empty() || has_control(text))
+    {
+        return Some(InputEvent::OtherModifier { t_ns });
+    }
     Some(InputEvent::Key {
         stroke: stroke_of(key, layout),
         class: classify(key, text, expected, replayed),
@@ -699,7 +731,13 @@ fn classify(key: &UserKey, text: &[u16], expected: Option<char>, replayed: bool)
         return KeyClass::Unseen;
     }
     if is_shortcut(key) {
-        return KeyClass::Reset;
+        let moves = has(key, CGEventFlags::MaskControl) && CONTROL_CURSOR_CODES.contains(&key.code);
+        let edits = has(key, CGEventFlags::MaskCommand) && EDIT_CODES.contains(&key.code);
+        return if moves || edits {
+            KeyClass::Unseen
+        } else {
+            KeyClass::Reset
+        };
     }
     if key.code == BACKSPACE_CODE {
         let modified = has(key, CGEventFlags::MaskShift) || has(key, CGEventFlags::MaskAlternate);
@@ -710,8 +748,12 @@ fn classify(key: &UserKey, text: &[u16], expected: Option<char>, replayed: bool)
         };
     }
     let typed = printable(text);
+    // Several characters at once: text from another program.
+    if typed.is_none() && !text.is_empty() && !has_control(text) {
+        return KeyClass::Unseen;
+    }
     // Enter, Tab, Esc, function keys: control characters.
-    if key.code > LAST_CHARACTER_CODE || (typed.is_none() && !text.is_empty()) {
+    if key.code > LAST_CHARACTER_CODE || has_control(text) {
         return KeyClass::Reset;
     }
     let own = replayed && key.foreign.is_none();
@@ -773,8 +815,16 @@ mod tests {
             LayoutId(1)
         }
 
-        fn key_char(&mut self, _stroke: &KeyStroke) -> Option<char> {
-            Some('a')
+        fn other_layout(&mut self, id: LayoutId) -> Option<LayoutId> {
+            Some(LayoutId(3 - id.0))
+        }
+
+        fn key_char(&mut self, stroke: &KeyStroke) -> Option<char> {
+            Some(if stroke.layout == LayoutId(1) {
+                'a'
+            } else {
+                'ф'
+            })
         }
 
         fn on_event(&mut self, event: &InputEvent, replayed: bool) -> Flow {
@@ -930,7 +980,18 @@ mod tests {
             class(51, CGEventFlags::MaskAlternate, "\u{7f}"),
             KeyClass::Reset
         );
-        assert_eq!(class(9, CGEventFlags::MaskCommand, "v"), KeyClass::Reset);
+        assert_eq!(class(17, CGEventFlags::MaskCommand, "t"), KeyClass::Reset);
+        // Paste, undo, cut and the Control cursor keys leave the cursor beside other text.
+        for code in EDIT_CODES {
+            assert_eq!(
+                class(code, CGEventFlags::MaskCommand, "v"),
+                KeyClass::Unseen
+            );
+        }
+        for code in CONTROL_CURSOR_CODES {
+            let moved = class(code, CGEventFlags::MaskControl, "\u{1}");
+            assert_eq!(moved, KeyClass::Unseen);
+        }
         assert_eq!(
             class(8, CGEventFlags::MaskControl, "\u{3}"),
             KeyClass::Reset
@@ -985,6 +1046,48 @@ mod tests {
             ..down(0)
         };
         assert_eq!(class_of(&kept, "ж", Some('a'), true), KeyClass::Unseen);
+    }
+
+    #[test]
+    fn a_string_of_the_other_layout_is_a_key_typed_there() {
+        let (mut core, seen) = core();
+        let now = Instant::now();
+        core.on_key(false, down(0), &['ф' as u16], now);
+        let InputEvent::Key { stroke, class, .. } = seen.lock().unwrap()[0].0 else {
+            panic!("not a key");
+        };
+        assert_eq!((stroke.layout, class), (LayoutId(2), KeyClass::Character));
+        // Held: it is rebuilt from the key, so it follows the layout at release.
+        double_tap(&mut core, false);
+        core.on_key(false, down(0), &['ф' as u16], now);
+        assert_eq!(core.gate.release(now)[0].foreign, None);
+    }
+
+    #[test]
+    fn a_held_string_of_several_characters_is_kept_whole() {
+        let (mut core, _seen) = core();
+        let now = Instant::now();
+        double_tap(&mut core, false);
+        let text: Vec<u16> = "hello, world".encode_utf16().collect();
+        core.on_key(false, down(0), &text, now);
+        let held = core.gate.release(now);
+        assert_eq!(held[0].foreign, Some(Text::new(&text)));
+        assert_eq!(
+            class_of(&down(0), "hello", Some('a'), false),
+            KeyClass::Unseen
+        );
+        assert_eq!(
+            class_of(&down(49), "ab", Some(' '), false),
+            KeyClass::Unseen
+        );
+    }
+
+    #[test]
+    fn a_function_key_without_a_character_leaves_the_line_alone() {
+        for code in IDLE_CODES {
+            let event = translate(&down(code), &[], LayoutId(1), None, false);
+            assert_eq!(event, Some(InputEvent::OtherModifier { t_ns: 0 }));
+        }
     }
 
     #[test]

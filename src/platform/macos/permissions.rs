@@ -24,7 +24,7 @@ use objc2_application_services::{
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFString, CFType};
 use objc2_foundation::{
     NSDistributedNotificationCenter, NSNotification, NSNotificationSuspensionBehavior, NSObject,
-    NSRunLoop, NSRunLoopCommonModes, NSTimer, NSURL, ns_string,
+    NSProcessInfo, NSRunLoop, NSRunLoopCommonModes, NSTimer, NSURL, ns_string,
 };
 
 use crate::core::types::Access;
@@ -110,28 +110,34 @@ pub fn request_once() {
 
 /// Name of the section of Privacy & Security that holds this permission.
 pub fn section_name() -> &'static str {
-    section_for(all_applications().is_some())
-}
-
-/// The section was renamed in macOS 27.3, which also brought the all-applications target.
-fn section_for(has_all_applications_target: bool) -> &'static str {
-    if has_all_applications_target {
-        "System & App Protection Override"
-    } else {
-        "Accessibility"
-    }
+    section().0
 }
 
 /// Title of the button that opens that section: its name, shortened to fit the panel.
 pub fn button_title() -> &'static str {
-    button_for(all_applications().is_some())
+    section().1
 }
 
-fn button_for(has_all_applications_target: bool) -> &'static str {
+fn section() -> (&'static str, &'static str) {
+    let version = NSProcessInfo::processInfo().operatingSystemVersion();
+    section_for(all_applications().is_some(), version.majorVersion)
+}
+
+/// Name and button title. macOS 27.3, which brought the all-applications target, renamed
+/// the section; 27.0 to 27.2 had a name of their own.
+fn section_for(
+    has_all_applications_target: bool,
+    major_version: isize,
+) -> (&'static str, &'static str) {
     if has_all_applications_target {
-        "Open Protection Override"
+        (
+            "System & App Protection Override",
+            "Open Protection Override",
+        )
+    } else if major_version >= 27 {
+        ("Device Control and Data Access", "Open Device Control")
     } else {
-        "Open Accessibility"
+        ("Accessibility", "Open Accessibility")
     }
 }
 
@@ -289,10 +295,11 @@ mod tests {
 
     #[test]
     fn the_section_is_named_after_the_system() {
-        assert_eq!(section_for(true), "System & App Protection Override");
-        assert_eq!(section_for(false), "Accessibility");
-        assert_eq!(button_for(true), "Open Protection Override");
-        assert_eq!(button_for(false), "Open Accessibility");
+        let names = |target, major| section_for(target, major).0;
+        assert_eq!(names(true, 27), "System & App Protection Override");
+        assert_eq!(names(false, 27), "Device Control and Data Access");
+        assert_eq!(names(false, 26), "Accessibility");
+        assert_eq!(names(false, 13), "Accessibility");
     }
 
     #[test]

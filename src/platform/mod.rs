@@ -19,6 +19,11 @@ pub trait LayoutProvider {
         self.pair().is_some_and(|pair| pair.get(id).is_some())
     }
 
+    /// The other layout of the pair; `None` if `id` is not in it.
+    fn other(&self, id: LayoutId) -> Option<LayoutId> {
+        self.pair()?.other(id).map(|map| map.id)
+    }
+
     /// What the key gives in its layout; `None` for a dead key or a layout outside the
     /// pair. Asked for every key, like `in_pair`.
     fn char_for(&self, stroke: &KeyStroke) -> Option<char> {

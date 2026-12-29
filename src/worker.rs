@@ -26,6 +26,9 @@ use crate::platform::{Injector, LayoutProvider, ScreenReader};
 const SWITCH_LIMIT: Duration = Duration::from_millis(300);
 /// Longest time one reading of the text at the cursor may take.
 const SCREEN_LIMIT: Duration = Duration::from_millis(100);
+/// An operation older than this erases nothing: held keys are released after `HOLD_LIMIT`,
+/// and may then be on screen before the tap has counted them.
+const MAX_AGE: Duration = Duration::from_millis(400);
 /// Time the focused application gets to follow the switch before held keys are re-posted.
 const SETTLE: Duration = Duration::from_millis(50);
 
@@ -175,6 +178,10 @@ impl<L: LayoutProvider + Send + 'static> crate::platform::macos::event_tap::TapH
         self.layouts.current()
     }
 
+    fn other_layout(&mut self, id: LayoutId) -> Option<LayoutId> {
+        self.layouts.other(id)
+    }
+
     fn key_char(&mut self, stroke: &KeyStroke) -> Option<char> {
         self.layouts.char_for(stroke)
     }
@@ -246,8 +253,9 @@ impl<L: LayoutProvider, I: Injector, R: ReleaseKeys, S: ScreenReader> Worker<L, 
             let at = self.screen.at_cursor(erase, SCREEN_LIMIT);
             plan = planner::check_screen(plan, &job.line, job.app, &at, &job.pair);
         }
-        // A click, a switch of application or missed keys since the trigger.
-        if self.shared.line().events != job.events {
+        // A click, a switch of application or missed keys since the trigger, or a worker
+        // that was delayed.
+        if self.shared.line().events != job.events || job.started.elapsed() > MAX_AGE {
             return;
         }
         let Plan::TypeOver { erase, out, to } = plan else {
@@ -610,6 +618,17 @@ mod tests {
         assert_eq!(rig.work(), ["type 1 п", "select 2", "release"]);
         assert!(started.elapsed() >= SWITCH_LIMIT);
         assert!(!rig.shared().busy.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_delayed_operation_erases_nothing() {
+        let mut rig = Rig::new();
+        rig.typed(&[5]);
+        assert!(rig.trigger());
+        let mut job = rig.jobs.try_recv().unwrap();
+        job.started -= MAX_AGE + Duration::from_millis(1);
+        rig.worker.perform(job);
+        assert_eq!(rig.work(), ["release"]);
     }
 
     #[test]

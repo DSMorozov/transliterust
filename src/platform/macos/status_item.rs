@@ -15,7 +15,8 @@ use objc2_app_kit::{
     NSVariableStatusItemLength, NSViewController, NSWorkspace,
 };
 use objc2_foundation::{
-    NSNotification, NSNotificationCenter, NSObject, NSRectEdge, NSString, ns_string,
+    NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol, NSRectEdge, NSString,
+    ns_string,
 };
 
 use super::settings_panel::{PanelModel, SettingsPanel};
@@ -139,7 +140,14 @@ impl ToggleTarget {
             .frontmostApplication()
             .filter(|app| app.processIdentifier() != own_pid());
         previous.replace(front);
-        NSApplication::sharedApplication(mtm).activate();
+        let application = NSApplication::sharedApplication(mtm);
+        // `activate` exists since macOS 14.
+        if application.respondsToSelector(sel!(activate)) {
+            application.activate();
+        } else {
+            #[allow(deprecated)]
+            application.activateIgnoringOtherApps(true);
+        }
         popover.showRelativeToRect_ofView_preferredEdge(button.bounds(), &button, NSRectEdge::MinY);
     }
 }
@@ -154,7 +162,11 @@ impl ToggleTarget {
             .frontmostApplication()
             .map(|app| app.processIdentifier());
         if should_give_back(front, own_pid()) {
-            NSApplication::sharedApplication(self.mtm()).yieldActivationToApplication(&previous);
+            let application = NSApplication::sharedApplication(self.mtm());
+            // Since macOS 14; before that no yielding is needed.
+            if application.respondsToSelector(sel!(yieldActivationToApplication:)) {
+                application.yieldActivationToApplication(&previous);
+            }
             previous.activateWithOptions(NSApplicationActivationOptions::empty());
         }
     }
