@@ -167,17 +167,19 @@ pub fn field_ends_with(rows: &[String], typed: &str) -> bool {
     false
 }
 
-/// Whether the screen would look the same with the keys typed after the click (from `click_at`
-/// on) standing earlier than at the end: they and some end of the text before them read the
-/// same in either order, as with a letter typed next to an equal one.
-pub fn place_is_ambiguous(typed: &str, click_at: usize) -> bool {
-    let typed: Vec<char> = comparable(typed).chars().collect();
-    let (before, after) = typed.split_at(click_at.min(typed.len()));
-    !after.is_empty()
-        && (1..=before.len()).any(|length| {
-            let end = &before[before.len() - length..];
-            [end, after].concat() == [after, end].concat()
-        })
+/// Whether a field that ends with the typed keys also shows that the cursor is at its end. It
+/// does unless keys were typed after a click: then only if the text typed since the last click,
+/// without blanks at its end, stands once in the field. That text went in at the cursor, so its
+/// only place being the end of the field puts the cursor there.
+pub fn cursor_shows(line: &LineSnapshot, typed: &str, rows: &[String]) -> bool {
+    if line.cursor_adrift {
+        return false;
+    }
+    if !line.cursor_unsure {
+        return true;
+    }
+    let since: String = typed.chars().skip(line.click_at.unwrap_or(0)).collect();
+    times_in_field(rows, since.trim_end()) == 1
 }
 
 /// Whether the single row of the field holds exactly the typed text, blanks at its end aside.
@@ -185,10 +187,12 @@ pub fn field_is(row: &str, typed: &str) -> bool {
     comparable(row.trim_end()) == comparable(typed.trim_end())
 }
 
-/// How many times `selected` stands in the input field. A break between rows may stand for a
+/// How many times `selected` stands in the input field, blanks at its end aside: those at the
+/// end of a row are not on the screen, so a text that ends with one may stand there unseen. A
+/// break between rows may stand for a
 /// space or for nothing: the larger count is taken.
 pub fn times_in_field(rows: &[String], selected: &str) -> usize {
-    let wanted: Vec<char> = comparable(selected).chars().collect();
+    let wanted: Vec<char> = comparable(selected.trim_end()).chars().collect();
     if wanted.is_empty() {
         return 0;
     }
@@ -515,7 +519,8 @@ fn out_char(pair: &LayoutPair, key: &KeyStroke, to: LayoutId) -> Option<OutChar>
 mod tests {
     use super::*;
     use crate::core::layout_map::LayoutMap;
-    use crate::core::types::{EditState, Mods};
+    use crate::core::typed_line::TypedLine;
+    use crate::core::types::{EditState, InputEvent, KeyClass, Mods};
 
     const EN: LayoutId = LayoutId(1);
     const RU: LayoutId = LayoutId(2);
@@ -927,5 +932,137 @@ mod tests {
         assert!(!recalls("gh", &at(None, false)));
         assert!(!recalls("gh", &at(Some("gh"), true)));
         assert!(!recalls("", &at(Some("gh"), false)));
+    }
+
+    /// Every short history of typing, erasing and clicking over older text that was never
+    /// seen: wherever Backspaces would be sent without Ctrl+E, they must do what the screen
+    /// promises.
+    #[test]
+    fn no_accepted_history_erases_in_the_wrong_place() {
+        const STEPS: usize = 6;
+        const LETTERS: [(u16, char); 3] = [(0, 'a'), (1, 'b'), (SPACE_CODE, ' ')];
+
+        #[derive(Clone)]
+        struct World {
+            line: TypedLine,
+            field: Vec<char>,
+            cursor: usize,
+            /// A click that no key followed: Ctrl+E would be needed.
+            stirred: bool,
+        }
+
+        fn key(code: u16, class: KeyClass) -> InputEvent {
+            let stroke = KeyStroke {
+                code,
+                mods: Mods::default(),
+                layout: LayoutId(1),
+            };
+            InputEvent::Key {
+                stroke,
+                class,
+                t_ns: 0,
+            }
+        }
+
+        fn check(world: &World, pair: &LayoutPair, counts: &mut [usize; 2]) {
+            let line = world.line.snapshot();
+            if world.stirred || line.keys.is_empty() {
+                return;
+            }
+            let typed = typed_text(&line.keys, pair).unwrap();
+            // Blanks at the end of a row are not on the screen.
+            let row: String = world.field.iter().collect();
+            let rows = [row.trim_end().to_string()];
+            if !field_ends_with(&rows, &typed) || !cursor_shows(&line, &typed, &rows) {
+                return;
+            }
+            let shown: Vec<char> = rows[0].chars().collect();
+            for start in 0..shown.len() {
+                for end in start + 1..=shown.len() {
+                    let selected: String = shown[start..end].iter().collect();
+                    if times_in_field(&rows, &selected) != 1 {
+                        continue;
+                    }
+                    let converted = "X".repeat(end - start);
+                    let rule = TerminalRule {
+                        clicks_move_cursor: false,
+                        screen_checked: false,
+                        screen_text: true,
+                    };
+                    let Some((old, new)) = terminal_tail(&line, &selected, &converted, pair, rule)
+                    else {
+                        continue;
+                    };
+                    let mut wanted = world.field.clone();
+                    wanted.splice(start..end, converted.chars());
+                    let mut done = world.field.clone();
+                    let from = world.cursor.saturating_sub(old.chars().count());
+                    done.splice(from..world.cursor, new.chars());
+                    counts[usize::from(done != wanted)] += 1;
+                }
+            }
+        }
+
+        fn walk(world: &World, steps: usize, pair: &LayoutPair, counts: &mut [usize; 2]) {
+            check(world, pair, counts);
+            if steps == 0 {
+                return;
+            }
+            let app = AppKind::Terminal;
+            for (code, ch) in LETTERS {
+                let mut next = world.clone();
+                let class = if code == SPACE_CODE {
+                    KeyClass::Space
+                } else {
+                    KeyClass::Character
+                };
+                next.line.on_event(&key(code, class), app);
+                next.field.insert(next.cursor, ch);
+                next.cursor += 1;
+                next.stirred = false;
+                walk(&next, steps - 1, pair, counts);
+            }
+            if world.cursor > 0 {
+                let mut next = world.clone();
+                next.line.on_event(&key(51, KeyClass::Backspace), app);
+                next.cursor -= 1;
+                next.field.remove(next.cursor);
+                next.stirred = false;
+                walk(&next, steps - 1, pair, counts);
+            }
+            for place in 0..=world.field.len() {
+                let mut next = world.clone();
+                next.line.on_event(&InputEvent::MouseDown { t_ns: 0 }, app);
+                next.cursor = place;
+                next.stirred = true;
+                walk(&next, steps - 1, pair, counts);
+            }
+        }
+
+        let mut first = LayoutMap::new(LayoutId(1), "en", "English");
+        let mut second = LayoutMap::new(LayoutId(2), "ru", "Russian");
+        for (code, ch) in LETTERS {
+            first.insert(code, Mods::default(), ch);
+            second.insert(code, Mods::default(), ch);
+        }
+        let pair = LayoutPair { first, second };
+        let mut counts = [0, 0];
+        for older in ["", "a", "b", "ab", "a "] {
+            for cursor in 0..=older.len() {
+                let mut line = TypedLine::default();
+                line.on_event(&InputEvent::FocusChanged, AppKind::Terminal);
+                let world = World {
+                    line,
+                    field: older.chars().collect(),
+                    cursor,
+                    stirred: false,
+                };
+                walk(&world, STEPS, &pair, &mut counts);
+            }
+        }
+        let [right, wrong] = counts;
+        println!("accepted: {right} right, {wrong} wrong");
+        assert!(right > 1000);
+        assert_eq!(wrong, 0);
     }
 }

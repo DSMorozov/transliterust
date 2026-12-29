@@ -17,7 +17,7 @@ const INTERRUPT_CODE: u16 = 8;
 /// Most keys remembered; the oldest are dropped first.
 pub const CAPACITY: usize = 256;
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct TypedLine {
     state: EditState,
     keys: Vec<KeyStroke>,

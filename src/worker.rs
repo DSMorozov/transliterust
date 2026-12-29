@@ -1365,14 +1365,10 @@ where
         }
         let typed = planner::typed_text(&job.line.keys, &job.pair).ok_or(Rule::NotInCommand)?;
         // After such a click the screen cannot show where the cursor is.
-        let same_looking = job
-            .line
-            .click_at
-            .is_some_and(|at| job.line.cursor_unsure && planner::place_is_ambiguous(&typed, at));
-        if !send_end && (job.line.cursor_adrift || same_looking) {
+        let rows = self.fresh_field(job)?;
+        if !send_end && !planner::cursor_shows(&job.line, &typed, &rows) {
             return Err(Rule::CursorUnseen);
         }
-        let rows = self.fresh_field(job)?;
         // Ctrl+E reaches only the end of the first line of a prompt of two.
         if send_end && rows.len() > 1 {
             return Err(Rule::PromptRows);
@@ -4614,5 +4610,18 @@ mod tests {
             drag_back(&mut rig, "hb").1,
             "terminal_no_typed_keys_for_this_drag"
         );
+    }
+
+    #[test]
+    fn what_was_typed_since_the_last_click_must_stand_once() {
+        let unseen = "screen_cannot_show_where_the_cursor_is";
+        // "gh hb", a click before it, "g", a click before that, "g": "ggh hb" on the screen
+        // is what typing at the end would give too.
+        let mut rig = switched();
+        click(&mut rig);
+        rig.typed(&[SPACE, 4, 11]);
+        serve(&mut rig);
+        on_screen(&rig, &["gh hb hb"]);
+        assert_eq!(drag_over(&mut rig, "gh").1, unseen);
     }
 }
