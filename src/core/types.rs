@@ -1,4 +1,18 @@
 //! Types shared by the core and the platform layer.
+//!
+//! The types that hold typed, selected, copied or on-screen text have a `Debug` of their own
+//! that gives lengths only, so that no log line can carry the text.
+
+use std::fmt;
+
+/// Stands for text in `Debug` output: only how much there is of it.
+pub(crate) struct Hidden(pub usize);
+
+impl fmt::Debug for Hidden {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "<{} hidden>", self.0)
+    }
+}
 
 /// Key code of the space bar.
 pub const SPACE_CODE: u16 = 49;
@@ -24,11 +38,18 @@ pub struct SourceKeys {
 }
 
 /// One physical key press as typed by the user.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct KeyStroke {
     pub code: u16,
     pub mods: Mods,
     pub layout: LayoutId,
+}
+
+/// Nothing of the key: it tells what was typed.
+impl fmt::Debug for KeyStroke {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeyStroke").finish_non_exhaustive()
+    }
 }
 
 /// Identity of an input field as far as Accessibility gives it. Web pages may recreate their
@@ -120,7 +141,7 @@ pub enum AppKind {
 }
 
 /// Copy of the remembered line at the moment of the trigger.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct LineSnapshot {
     pub state: EditState,
     pub keys: Vec<KeyStroke>,
@@ -135,13 +156,40 @@ pub struct LineSnapshot {
     pub switched_away: bool,
 }
 
+impl fmt::Debug for LineSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LineSnapshot")
+            .field("state", &self.state)
+            .field("keys", &Hidden(self.keys.len()))
+            .field("boundary", &self.boundary)
+            .field("cursor_unsure", &self.cursor_unsure)
+            .field("known_from_start", &self.known_from_start)
+            .field("switched_away", &self.switched_away)
+            .finish()
+    }
+}
+
 /// Answer to "is there a selection?".
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Probe {
     NotAsked,
     Text(String),
     Empty,
     Unavailable,
+}
+
+impl fmt::Debug for Probe {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotAsked => f.write_str("NotAsked"),
+            Self::Text(text) => f
+                .debug_tuple("Text")
+                .field(&Hidden(text.chars().count()))
+                .finish(),
+            Self::Empty => f.write_str("Empty"),
+            Self::Unavailable => f.write_str("Unavailable"),
+        }
+    }
 }
 
 /// What Cmd+C gave.
@@ -180,7 +228,7 @@ pub enum Pasted {
 
 /// What is on screen at the cursor, as far as the application tells. The default means
 /// that it tells nothing.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct AtCursor {
     /// Some text is selected.
     pub selected: bool,
@@ -193,21 +241,50 @@ pub struct AtCursor {
     pub unsure: bool,
 }
 
+impl fmt::Debug for AtCursor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let length = |text: &Option<String>| text.as_ref().map(|t| Hidden(t.chars().count()));
+        f.debug_struct("AtCursor")
+            .field("selected", &self.selected)
+            .field("before", &length(&self.before))
+            .field("after", &length(&self.after))
+            .field("unsure", &self.unsure)
+            .finish()
+    }
+}
+
 /// Result of converting a selection.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Converted {
     pub text: String,
     pub from: LayoutId,
     pub to: LayoutId,
 }
 
+impl fmt::Debug for Converted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Converted")
+            .field("text", &Hidden(self.text.chars().count()))
+            .field("from", &self.from)
+            .field("to", &self.to)
+            .finish()
+    }
+}
+
 /// One character to post.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct OutChar {
     pub ch: char,
     /// Physical key of the character in the target layout; `None` if the layout has no key for it.
     pub code: Option<u16>,
     pub mods: Mods,
+}
+
+/// Nothing of the character or of its key.
+impl fmt::Debug for OutChar {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OutChar").finish_non_exhaustive()
+    }
 }
 
 /// Keyboard shortcut posted by the application.
@@ -222,7 +299,7 @@ pub enum Chord {
 }
 
 /// What to do on a trigger.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Plan {
     Nothing,
     /// Change nothing and give a short system sound.
@@ -236,6 +313,26 @@ pub enum Plan {
         text: String,
         to: LayoutId,
     },
+}
+
+impl fmt::Debug for Plan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Nothing => f.write_str("Nothing"),
+            Self::Refuse => f.write_str("Refuse"),
+            Self::TypeOver { erase, out, to } => f
+                .debug_struct("TypeOver")
+                .field("erase", erase)
+                .field("out", &Hidden(out.len()))
+                .field("to", to)
+                .finish(),
+            Self::Paste { text, to } => f
+                .debug_struct("Paste")
+                .field("text", &Hidden(text.chars().count()))
+                .field("to", to)
+                .finish(),
+        }
+    }
 }
 
 /// Whether the application may watch and change the input of every application.
@@ -302,5 +399,94 @@ mod tests {
         assert_eq!(Access::Granted.with_tap(false), Access::Granted);
         assert_eq!(Access::Limited.with_tap(true), Access::Limited);
         assert_eq!(Access::Missing.with_tap(true), Access::Missing);
+    }
+
+    const SECRET: &str = "Zq7secret";
+
+    /// Both `Debug` forms, which must give neither the text nor its letters as characters.
+    fn shown(value: &impl fmt::Debug) -> String {
+        let shown = format!("{value:?}\n{value:#?}");
+        assert!(!shown.contains(SECRET), "text in Debug output");
+        assert!(!shown.contains("'Z'"), "a character in Debug output");
+        shown
+    }
+
+    fn key() -> KeyStroke {
+        KeyStroke {
+            code: 4242,
+            mods: Mods::default(),
+            layout: LayoutId(1),
+        }
+    }
+
+    #[test]
+    fn debug_of_a_key_stroke_hides_the_key() {
+        assert!(!shown(&key()).contains("4242"));
+        let event = InputEvent::Key {
+            stroke: key(),
+            class: KeyClass::Character,
+            t_ns: 0,
+        };
+        assert!(!shown(&event).contains("4242"));
+    }
+
+    #[test]
+    fn debug_of_a_line_snapshot_hides_the_keys() {
+        let line = LineSnapshot {
+            keys: vec![key(); 3],
+            ..LineSnapshot::default()
+        };
+        let shown = shown(&line);
+        assert!(!shown.contains("4242"));
+        assert!(shown.contains("keys: <3 hidden>"));
+    }
+
+    #[test]
+    fn debug_of_selected_and_copied_text_gives_its_length_only() {
+        let probe = Probe::Text(SECRET.to_owned());
+        assert!(shown(&probe).contains("<9 hidden>"));
+        let copied = Copied {
+            probe,
+            from_empty_selection: None,
+            miss: None,
+        };
+        assert!(shown(&copied).contains("<9 hidden>"));
+    }
+
+    #[test]
+    fn debug_of_the_text_at_the_cursor_gives_its_length_only() {
+        let at = AtCursor {
+            before: Some(SECRET.to_owned()),
+            after: Some(SECRET.to_owned()),
+            ..AtCursor::default()
+        };
+        assert!(shown(&at).contains("<9 hidden>"));
+    }
+
+    #[test]
+    fn debug_of_converted_and_planned_text_gives_its_length_only() {
+        let converted = Converted {
+            text: SECRET.to_owned(),
+            from: LayoutId(1),
+            to: LayoutId(2),
+        };
+        assert!(shown(&converted).contains("<9 hidden>"));
+        let out = OutChar {
+            ch: 'Z',
+            code: Some(4242),
+            mods: Mods::default(),
+        };
+        assert!(!shown(&out).contains("4242"));
+        let typed = Plan::TypeOver {
+            erase: 1,
+            out: vec![out; 9],
+            to: LayoutId(2),
+        };
+        assert!(shown(&typed).contains("<9 hidden>"));
+        let pasted = Plan::Paste {
+            text: SECRET.to_owned(),
+            to: LayoutId(2),
+        };
+        assert!(shown(&pasted).contains("<9 hidden>"));
     }
 }

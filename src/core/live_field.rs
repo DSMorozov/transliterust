@@ -4,6 +4,10 @@
 //! what stood there: a blank that was dropped at the break (measured), or nothing, inside a
 //! word longer than the row.
 
+use std::fmt;
+
+use crate::core::types::Hidden;
+
 /// The field as one text; `None` is the break between two rows.
 pub type Text = Vec<Option<char>>;
 
@@ -20,10 +24,20 @@ pub fn text(rows: &[String]) -> Text {
 }
 
 /// Where the removed text stood: what is before and after it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Slot {
     pub prefix: Text,
     pub suffix: Text,
+}
+
+/// The field is what is on screen: only the lengths are given.
+impl fmt::Debug for Slot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Slot")
+            .field("prefix", &Hidden(self.prefix.len()))
+            .field("suffix", &Hidden(self.suffix.len()))
+            .finish()
+    }
 }
 
 impl Slot {
@@ -50,7 +64,7 @@ impl Slot {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Removed {
     /// Exactly the copied text: the selection was live. No slot if it cannot be told which of
     /// its places it was.
@@ -63,6 +77,20 @@ pub enum Removed {
     Nothing,
     /// Anything else, or it cannot be told.
     Other,
+}
+
+impl fmt::Debug for Removed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Selection(slot) => f.debug_tuple("Selection").field(slot).finish(),
+            Self::SelectionAndBlank(slot) => {
+                f.debug_tuple("SelectionAndBlank").field(slot).finish()
+            }
+            Self::OneCharacter(_) => f.debug_tuple("OneCharacter").field(&Hidden(1)).finish(),
+            Self::Nothing => f.write_str("Nothing"),
+            Self::Other => f.write_str("Other"),
+        }
+    }
 }
 
 /// The places of `copied` in the rows of the field.
@@ -519,5 +547,22 @@ mod tests {
             Some(0)
         );
         assert_eq!(hidden_blanks(&rows(&["gh hb."]), &ending_in_one, '.'), None);
+    }
+
+    #[test]
+    fn debug_of_what_was_on_screen_gives_lengths_only() {
+        let slot = Slot {
+            prefix: text(&rows(&["Zq7secret"])),
+            suffix: text(&rows(&["Zq7"])),
+        };
+        let removed = [
+            Removed::Selection(Some(slot.clone())),
+            Removed::SelectionAndBlank(Some(slot)),
+            Removed::OneCharacter('Z'),
+        ];
+        let shown = format!("{removed:?}\n{removed:#?}");
+        assert!(!shown.contains('Z'));
+        assert!(!shown.contains('q'));
+        assert!(shown.contains("<9 hidden>"));
     }
 }

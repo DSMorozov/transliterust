@@ -7,13 +7,15 @@
 //! Posting needs the Accessibility permission; without it the system drops the events
 //! silently. Nothing here is logged: the events carry what the user typed.
 
+use std::fmt;
+
 use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation,
     CGEventType,
 };
 
-use crate::core::types::{Chord, OutChar};
+use crate::core::types::{Chord, Hidden, OutChar};
 use crate::platform::Injector;
 use crate::platform::macos::event_tap::MAX_TEXT_UNITS;
 
@@ -31,12 +33,21 @@ const E_CODE: u16 = 14;
 const LEFT_CODE: u16 = 123;
 
 /// One event of our own: a key going down or up.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Post {
     code: u16,
     down: bool,
     ch: Option<char>,
     flags: CGEventFlags,
+}
+
+/// Neither the key nor its character: they are what is typed.
+impl fmt::Debug for Post {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Post")
+            .field("down", &self.down)
+            .finish_non_exhaustive()
+    }
 }
 
 fn press(code: u16, ch: Option<char>, flags: CGEventFlags) -> [Post; 2] {
@@ -103,10 +114,18 @@ fn post_own(posts: &[Post]) {
 }
 
 /// The string of a key event.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Text {
     units: [u16; MAX_TEXT_UNITS],
     length: u8,
+}
+
+impl fmt::Debug for Text {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Text")
+            .field(&Hidden(usize::from(self.length)))
+            .finish()
+    }
 }
 
 impl Text {
@@ -127,7 +146,7 @@ impl Text {
 ///
 /// The original event is not re-posted: a marker set on a copy has no effect, and the copy
 /// may carry the text of the previous layout.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct UserKey {
     pub kind: CGEventType,
     pub code: u16,
@@ -137,6 +156,18 @@ pub(crate) struct UserKey {
     /// Set when the string is not what the key gives in its layout (text expander,
     /// dictation): it is then re-posted as it is.
     pub foreign: Option<Text>,
+}
+
+/// Neither the key nor its modifiers: they tell what the user typed.
+impl fmt::Debug for UserKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UserKey")
+            .field("kind", &self.kind)
+            .field("autorepeat", &self.autorepeat)
+            .field("t_ns", &self.t_ns)
+            .field("foreign", &self.foreign)
+            .finish_non_exhaustive()
+    }
 }
 
 impl UserKey {
@@ -345,5 +376,26 @@ mod tests {
             assert_eq!(CGEvent::r#type(Some(&event)), kind);
             assert_eq!(UserKey::read(kind, &event), key);
         }
+    }
+
+    #[test]
+    fn debug_of_keys_gives_neither_code_nor_character() {
+        let secret: Vec<u16> = "Zq7secret".encode_utf16().collect();
+        let key = UserKey {
+            kind: CGEventType::KeyDown,
+            code: 4242,
+            flags: CGEventFlags(0),
+            autorepeat: 0,
+            t_ns: 0,
+            foreign: Some(Text::new(&secret)),
+        };
+        let shown_key = format!("{key:?}\n{key:#?}");
+        assert!(!shown_key.contains("4242"));
+        // The first units of the string, as a list of numbers would show them.
+        assert!(!shown_key.contains("90,") && !shown_key.contains("113"));
+        assert!(shown_key.contains("<9 hidden>"));
+        let post = press(4242, Some('Z'), CGEventFlags(0));
+        let shown_post = format!("{post:?}\n{post:#?}");
+        assert!(!shown_post.contains("4242") && !shown_post.contains('Z'));
     }
 }

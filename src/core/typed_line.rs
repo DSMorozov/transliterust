@@ -5,8 +5,10 @@
 //! The buffer does not know about secure input or the layout pair: when either makes the
 //! keys unusable, the producer of the events sends `InputEvent::Interrupted`.
 
+use std::fmt;
+
 use crate::core::types::{
-    AppKind, EditState, InputEvent, KeyClass, KeyStroke, LineSnapshot, SPACE_CODE,
+    AppKind, EditState, Hidden, InputEvent, KeyClass, KeyStroke, LineSnapshot, SPACE_CODE,
 };
 
 /// The key that in Claude Code turns the Enter after it into a line break.
@@ -17,7 +19,7 @@ const INTERRUPT_CODE: u16 = 8;
 /// Most keys remembered; the oldest are dropped first.
 pub const CAPACITY: usize = 256;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct TypedLine {
     state: EditState,
     keys: Vec<KeyStroke>,
@@ -34,6 +36,22 @@ pub struct TypedLine {
     enter_seen: bool,
     /// See `LineSnapshot::switched_away`.
     switched_away: bool,
+}
+
+/// The keys are what the user typed: only their number is given.
+impl fmt::Debug for TypedLine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TypedLine")
+            .field("state", &self.state)
+            .field("keys", &Hidden(self.keys.len()))
+            .field("boundary", &self.boundary)
+            .field("mid_word", &self.mid_word)
+            .field("cursor_unsure", &self.cursor_unsure)
+            .field("known_from_start", &self.known_from_start)
+            .field("enter_seen", &self.enter_seen)
+            .field("switched_away", &self.switched_away)
+            .finish()
+    }
 }
 
 impl TypedLine {
@@ -570,5 +588,16 @@ mod tests {
             line.on_event(&event, app);
             assert!(!line.snapshot().switched_away, "{event:?}");
         }
+    }
+
+    #[test]
+    fn debug_of_the_typed_line_gives_the_number_of_keys_only() {
+        let line = TypedLine {
+            keys: vec![stroke(4242); 3],
+            ..TypedLine::default()
+        };
+        let shown = format!("{line:?}\n{line:#?}");
+        assert!(!shown.contains("4242"));
+        assert!(shown.contains("keys: <3 hidden>"));
     }
 }

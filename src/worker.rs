@@ -16,6 +16,7 @@
 
 use std::cell::Cell;
 use std::collections::VecDeque;
+use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
@@ -36,7 +37,7 @@ use crate::core::planner;
 use crate::core::settings::Settings;
 use crate::core::typed_line::TypedLine;
 use crate::core::types::{
-    AppKind, AtCursor, Chord, Converted, Copied, CopyMiss, EditState, FieldId, InputEvent,
+    AppKind, AtCursor, Chord, Converted, Copied, CopyMiss, EditState, FieldId, Hidden, InputEvent,
     KeyClass, KeyStroke, LayoutId, LineSnapshot, Mods, OutChar, Pasted, Plan, Probe, SourceKeys,
 };
 use crate::platform::macos::app_kind;
@@ -140,13 +141,23 @@ enum Before {
 }
 
 /// The field as read from the screen.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct Field {
     rows: Vec<String>,
     /// Characters in a row of it.
     width: usize,
     /// The program takes keys as commands.
     vim: bool,
+}
+
+impl fmt::Debug for Field {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Field")
+            .field("rows", &Hidden(self.rows.len()))
+            .field("width", &self.width)
+            .field("vim", &self.vim)
+            .finish()
+    }
 }
 
 /// How a replacement in the program's selection is turned back.
@@ -167,7 +178,7 @@ enum Remembered {
 }
 
 /// Text that was put in place of other text, the unit a second trigger turns back.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct Replaced {
     old: String,
     new: String,
@@ -178,6 +189,19 @@ struct Replaced {
     input: Option<FieldId>,
     /// Set where it replaced a selection of the program in the terminal.
     live: Option<Live>,
+}
+
+impl fmt::Debug for Replaced {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Replaced")
+            .field("old", &Hidden(self.old.chars().count()))
+            .field("new", &Hidden(self.new.chars().count()))
+            .field("from", &self.from)
+            .field("to", &self.to)
+            .field("input", &self.input)
+            .field("live", &self.live)
+            .finish()
+    }
 }
 
 impl Replaced {
@@ -5212,5 +5236,38 @@ mod tests {
         assert!(rig.trigger());
         assert_eq!(rig.work()[0], "type 1 g");
         assert_eq!(record(&rig).1[0], "last_word");
+    }
+
+    #[test]
+    fn debug_of_what_the_worker_keeps_gives_no_text() {
+        let secret = "Zq7secret".to_owned();
+        let replaced = Replaced {
+            old: secret.clone(),
+            new: secret.clone(),
+            from: EN,
+            to: EN,
+            input: None,
+            live: None,
+        };
+        let field = Field {
+            rows: vec![secret],
+            width: 80,
+            vim: false,
+        };
+        let mut line = Line {
+            replaced: Some((0, replaced.clone())),
+            before: Before::Read(Some(field)),
+            ..Line::default()
+        };
+        let id = FieldId {
+            pid: 1,
+            window: 1,
+            element: 1,
+        };
+        line.memory
+            .put(id, Remembered::Replaced(replaced), Instant::now());
+        let shown = format!("{line:?}\n{line:#?}");
+        assert!(!shown.contains("Zq7"), "text in Debug output");
+        assert!(shown.contains("<9 hidden>"));
     }
 }
