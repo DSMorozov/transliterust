@@ -1,7 +1,8 @@
 //! Types shared by the core and the platform layer.
 //!
 //! The types that hold typed, selected, copied or on-screen text have a `Debug` of their own
-//! that gives lengths only, so that no log line can carry the text.
+//! that gives lengths only: these types do not print their text. Plain strings taken out of
+//! them still do.
 
 use std::fmt;
 
