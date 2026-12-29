@@ -117,6 +117,9 @@ pub struct Line {
     /// A button went down in another application since the last switch by keys: it may have
     /// been the click that brought the terminal back.
     pressed_outside: bool,
+    /// A key other than a switch since the last switch key or button press. The notice of a
+    /// new front application may come after keys that already went to it.
+    keys_since_switch: bool,
 }
 
 /// What is kept for a field that was left.
@@ -221,6 +224,7 @@ impl Line {
         );
         match event {
             InputEvent::MouseDown { .. } => {
+                self.keys_since_switch = false;
                 self.conclude_press();
                 if app == AppKind::Terminal {
                     self.open_press = true;
@@ -229,16 +233,23 @@ impl Line {
                 }
             }
             InputEvent::FocusChanged => {
+                // Such a key may have gone to the terminal that is only now reported. After a
+                // switch by another shortcut (Cmd+Q, Cmd+H) this costs a sound.
+                if app == AppKind::Terminal && self.keys_since_switch {
+                    self.drop_kept();
+                }
                 self.conclude_press();
                 if app == AppKind::Terminal && self.pressed_outside {
                     self.stir();
                 }
             }
             _ if switch => {
+                self.keys_since_switch = false;
                 self.conclude_press();
                 self.pressed_outside = false;
             }
             InputEvent::Key { .. } => {
+                self.keys_since_switch = true;
                 self.open_press = false;
                 self.stirred = false;
                 if app == AppKind::Terminal {
@@ -407,7 +418,12 @@ impl Shared {
 
     /// Drops the fields left too long ago.
     pub fn expire(&self) {
-        self.line().memory.expire(Instant::now());
+        let mut line = self.line();
+        line.memory.expire(Instant::now());
+        // Terminal keys are of no use sooner, so they do not stay longer either.
+        line.memory.retain(|content| {
+            !matches!(content, Remembered::Terminal(kept) if kept.at.elapsed() >= TERMINAL_KEPT)
+        });
     }
 
     /// Which shortcuts change the input source; told by the main thread, none until then.
@@ -4612,6 +4628,27 @@ mod tests {
         );
     }
 
+    /// The notice of the new front application can come after the first keys.
+    #[test]
+    fn a_key_before_the_notice_of_the_return_drops_the_kept_keys() {
+        for (class, code) in [(KeyClass::Unseen, 123), (KeyClass::Character, 5)] {
+            let mut rig = returned_after(|_| {});
+            key_event(&mut rig, 48, KeyClass::Switch);
+            front(&rig, "com.microsoft.VSCode");
+            rig.engine.handle(&InputEvent::FocusChanged, false);
+            key_event(&mut rig, 48, KeyClass::Switch);
+            // Ghostty has the key, the application does not know yet.
+            key_event(&mut rig, code, class);
+            front(&rig, GHOSTTY);
+            rig.engine.handle(&InputEvent::FocusChanged, false);
+            serve(&mut rig);
+            rig.log.lock().unwrap().clear();
+            on_screen(&rig, &["gh hb"]);
+            let (done, why) = drag_back(&mut rig, "hb");
+            assert!(!typed_over(&done), "{class:?}: {done:?} {why}");
+        }
+    }
+
     #[test]
     fn what_was_typed_since_the_last_click_must_stand_once() {
         let unseen = "screen_cannot_show_where_the_cursor_is";
@@ -4623,5 +4660,20 @@ mod tests {
         serve(&mut rig);
         on_screen(&rig, &["gh hb hb"]);
         assert_eq!(drag_over(&mut rig, "gh").1, unseen);
+    }
+
+    #[test]
+    fn kept_keys_leave_memory_when_they_can_no_longer_be_used() {
+        let rig = returned(true);
+        rig.shared().expire();
+        assert!(!rig.shared().line().memory.is_empty());
+        let old = Instant::now().checked_sub(TERMINAL_KEPT).unwrap();
+        rig.shared().line().memory.for_each_mut(|content| {
+            if let Remembered::Terminal(kept) = content {
+                kept.at = old;
+            }
+        });
+        rig.shared().expire();
+        assert!(rig.shared().line().memory.is_empty());
     }
 }
