@@ -148,6 +148,8 @@ pub struct AtCursor {
     pub selected: bool,
     /// The text just before the cursor or the selection.
     pub before: Option<String>,
+    /// The text just after them; read only where nothing has to be erased.
+    pub after: Option<String>,
     /// A missing text does not mean that the application reports none: the request ran out of
     /// time, or the application is one that changes typed text by itself.
     pub unsure: bool,

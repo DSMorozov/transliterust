@@ -88,6 +88,8 @@ pub enum Flow {
     Continue,
     /// The trigger: hold the user's keys from now until `TapHandle::release`.
     Hold,
+    /// The key was for the application itself: nobody else gets it.
+    Swallow,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -273,6 +275,9 @@ impl Core {
             Some(event) => self.handler.on_event(&event, replayed),
             None => Flow::Continue,
         };
+        if flow == Flow::Swallow && !replayed {
+            return (Verdict::Swallow, None);
+        }
         let started = (flow == Flow::Hold && !replayed).then(|| self.gate.hold(now));
         (Verdict::Pass, started)
     }

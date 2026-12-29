@@ -13,6 +13,7 @@ use std::thread;
 use std::time::Duration;
 
 use block2::RcBlock;
+use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
@@ -34,13 +35,24 @@ use transliterust::platform::macos::layouts::MacLayouts;
 use transliterust::platform::macos::permissions::{self, PermissionWatcher};
 use transliterust::platform::macos::selection::AxSelection;
 use transliterust::platform::macos::settings_store::DefaultsStore;
-use transliterust::platform::macos::status_item::MenuBar;
+use transliterust::platform::macos::status_item::{CLOSE_PANEL, MenuBar};
 use transliterust::platform::macos::{app_kind, autostart, ffi};
 use transliterust::platform::{Alert, AppControl, LayoutProvider, SettingsStore};
 use transliterust::worker::{Engine, Front, Job, ReleaseKeys, Shared, Worker};
 
 /// How often the taps and the current layout are checked, in case a notification was lost.
 const CHECK_SECONDS: f64 = 1.0;
+
+/// Longest wait on quitting for the clipboard to be put back.
+const QUIT_WAIT: Duration = Duration::from_millis(200);
+
+fn close_panel() {
+    // SAFETY: no object is passed with the notification.
+    unsafe {
+        NSNotificationCenter::defaultCenter()
+            .postNotificationName_object(&NSString::from_str(CLOSE_PANEL), None);
+    }
+}
 
 /// What to do with the taps: remove the current ones, create new ones.
 fn tap_action(wanted: bool, has_tap: bool, running: bool) -> (bool, bool) {
@@ -115,12 +127,13 @@ impl App {
         let mut failed = false;
         if start {
             self.shared.forget();
-            let engine = Engine::new(
+            let mut engine = Engine::new(
                 self.layouts.clone(),
                 ffi::secure_input_enabled,
                 self.shared.clone(),
                 self.jobs.clone(),
             );
+            engine.close_panel = Box::new(|| DispatchQueue::main().exec_async(close_panel));
             match EventTap::start(engine) {
                 Ok(started) => {
                     self.current_tap.set(Some(started.handle()));
@@ -211,6 +224,11 @@ impl AppControl for App {
         // Termination does not run destructors: remove the taps and release keys first.
         self.current_tap.set(None);
         *self.tap.borrow_mut() = None;
+        // The user's clipboard may still be awaiting its return.
+        let (done, settled) = mpsc::channel();
+        if self.jobs.send(Job::Settle(done)).is_ok() {
+            let _ = settled.recv_timeout(QUIT_WAIT);
+        }
         NSApplication::sharedApplication(self.mtm).terminate(None);
     }
 }

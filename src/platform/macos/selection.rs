@@ -8,7 +8,7 @@ use std::ptr::NonNull;
 use std::time::{Duration, Instant};
 
 use objc2_application_services::{AXError, AXUIElement, AXValue, AXValueType};
-use objc2_core_foundation::{CFHash, CFRange, CFRetained, CFString, CFType};
+use objc2_core_foundation::{CFHash, CFNumber, CFRange, CFRetained, CFString, CFType};
 
 use crate::core::types::{AtCursor, FieldId, Probe};
 use crate::platform::{ScreenReader, SelectionReader};
@@ -62,6 +62,12 @@ impl ScreenReader for AxSelection {
         let started = Instant::now();
         let mut at = read_at_cursor(units, limit);
         at.unsure = at.before.is_none() && timed_out(started.elapsed(), limit);
+        at
+    }
+
+    fn around_cursor(&self, units: usize, limit: Duration) -> AtCursor {
+        let mut at = self.at_cursor(units, limit);
+        at.after = focused_element(limit).and_then(|focused| text_after(&focused, units));
         at
     }
 
@@ -141,10 +147,25 @@ fn selected_range(element: &AXUIElement) -> Option<CFRange> {
 
 fn text_before(element: &AXUIElement, location: isize, units: usize) -> Option<String> {
     let take = location.min(isize::try_from(units).ok()?);
-    let mut range = CFRange {
-        location: location - take,
-        length: take,
-    };
+    text_in(
+        element,
+        CFRange {
+            location: location - take,
+            length: take,
+        },
+    )
+}
+
+fn text_after(element: &AXUIElement, units: usize) -> Option<String> {
+    let range = selected_range(element)?;
+    let count = attribute(element, "AXNumberOfCharacters").ok()?;
+    let count = count.downcast::<CFNumber>().ok()?.as_isize()?;
+    let location = range.location + range.length;
+    let length = (count - location).min(isize::try_from(units).ok()?);
+    (length > 0).then(|| text_in(element, CFRange { location, length }))?
+}
+
+fn text_in(element: &AXUIElement, mut range: CFRange) -> Option<String> {
     // SAFETY: `range` is the structure that belongs to the type.
     let range = unsafe { AXValue::new(AXValueType::CFRange, NonNull::from(&mut range).cast()) }?;
     let name = CFString::from_static_str("AXStringForRange");

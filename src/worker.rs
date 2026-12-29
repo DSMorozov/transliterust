@@ -1,6 +1,6 @@
 //! The engine behind the event tap and the worker that carries out a plan (slice S9).
 //!
-//! [`Engine`] runs on the tap thread: it follows the typed line and, on a trigger, hands a
+//! [`Engine`] runs on the tap thread: it follows the typed line and, on a trigger, acts a
 //! [`Job`] to the worker and asks for the user's keys to be held. [`Worker`] runs on its own
 //! thread: it replaces the word, switches the layout and releases the keys, also on failure.
 //! Typed text is never logged.
@@ -47,10 +47,11 @@ const MAX_AGE: Duration = Duration::from_millis(400);
 /// How long the keys are held for a selection, counted anew before each long step. The tap
 /// caps the whole hold.
 const SELECTION_HOLD: Duration = Duration::from_secs(3);
-/// Text read before the cursor to see whether anything is selected, in UTF-16 units.
-const CURSOR_PROOF_UNITS: usize = 8;
+/// Text read on each side of the cursor to see whether anything is selected, in UTF-16 units.
+const CURSOR_PROOF_UNITS: usize = 200;
 /// Pause between two looks at a late copy or paste.
 const FOLLOW_STEP: Duration = Duration::from_millis(10);
+const ESCAPE_CODE: u16 = 53;
 /// Time the focused application gets to follow the switch before held keys are re-posted.
 const SETTLE: Duration = Duration::from_millis(50);
 
@@ -73,8 +74,9 @@ pub struct Line {
     /// Counts the times the line was ended, so that a late identification is not applied to
     /// another line.
     serial: u64,
-    /// Counts clicks and shortcuts, after which the clipboard may be changed by the user.
-    hands: u64,
+    /// Counts keys, clicks and changes of application, after which the clipboard may have been
+    /// changed by the user.
+    acts: u64,
     /// The field the line is typed in, if it was identified.
     field: Option<FieldId>,
     memory: FieldMemory<Remembered>,
@@ -109,15 +111,9 @@ impl Line {
             InputEvent::Interrupted => self.memory.clear(),
             _ => {}
         }
-        if matches!(
-            event,
-            InputEvent::MouseDown { .. }
-                | InputEvent::Key {
-                    class: KeyClass::Reset | KeyClass::Unseen | KeyClass::Switch,
-                    ..
-                }
-        ) {
-            self.hands += 1;
+        // Everything but the Shift of the trigger itself.
+        if !matches!(event, InputEvent::LeftShift { .. }) {
+            self.acts += 1;
         }
         if !matches!(
             event,
@@ -182,12 +178,29 @@ pub struct Shared {
     pub front: ArcSwap<Front>,
     pub panel_shown: AtomicBool,
     busy: AtomicBool,
-    /// `Line::hands` when the clipboard was last used.
-    clipboard_hands: AtomicU64,
+    /// `Line::acts` when the clipboard was last used.
+    clipboard_acts: AtomicU64,
+    /// Our text is on the clipboard, waiting for a paste that was not taken in time.
+    awaited: Mutex<Option<Awaited>>,
     line: Mutex<Line>,
 }
 
+/// Where and when a paste was sent that the application has not taken.
+#[derive(Debug)]
+struct Awaited {
+    since: Instant,
+    app: String,
+    field: Option<FieldId>,
+    /// `Line::acts` at the start of the wait, and when the field was last looked at.
+    acts: u64,
+    looked: u64,
+}
+
 impl Shared {
+    fn awaited(&self) -> MutexGuard<'_, Option<Awaited>> {
+        self.awaited.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn line(&self) -> MutexGuard<'_, Line> {
         self.line.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -212,6 +225,8 @@ pub enum Job {
     Identify(u64),
     /// The text of the focused field was edited: what is kept for it no longer holds.
     Forget,
+    /// The application quits: put the clipboard back and say so.
+    Settle(Sender<()>),
 }
 
 /// One trigger, as it was seen on the tap thread.
@@ -241,6 +256,8 @@ pub struct Engine<L> {
     shared: Arc<Shared>,
     jobs: Sender<Job>,
     double_tap: DoubleTap,
+    /// Asks the main thread to close the settings panel. Must not wait.
+    pub close_panel: Box<dyn Fn() + Send>,
 }
 
 impl<L: LayoutProvider> Engine<L> {
@@ -256,7 +273,24 @@ impl<L: LayoutProvider> Engine<L> {
             shared,
             jobs,
             double_tap: DoubleTap::default(),
+            close_panel: Box::new(|| {}),
         }
+    }
+
+    /// Esc while the settings panel is shown closes it, whichever application gets the keys.
+    /// True if the key was used for that.
+    pub fn closes_panel(&self, event: &InputEvent) -> bool {
+        let InputEvent::Key { stroke, .. } = event else {
+            return false;
+        };
+        let closes = stroke.code == ESCAPE_CODE
+            && !stroke.mods.option
+            && !stroke.mods.shift
+            && self.shared.panel_shown.load(Ordering::Acquire);
+        if closes {
+            (self.close_panel)();
+        }
+        closes
     }
 
     /// Returns `true` if an operation was started: the user's keys must then be held until
@@ -368,7 +402,9 @@ impl<L: LayoutProvider + Send + 'static> crate::platform::macos::event_tap::TapH
         replayed: bool,
     ) -> crate::platform::macos::event_tap::Flow {
         use crate::platform::macos::event_tap::Flow;
-        if self.handle(event, replayed) {
+        if !replayed && self.closes_panel(event) {
+            Flow::Swallow
+        } else if self.handle(event, replayed) {
             Flow::Hold
         } else {
             Flow::Continue
@@ -408,7 +444,7 @@ fn in_order(jobs: impl Iterator<Item = Job>) -> VecDeque<Job> {
     let (mut forget, mut identify) = (false, None);
     for job in jobs {
         match job {
-            Job::Operation(_) => ordered.push_back(job),
+            Job::Operation(_) | Job::Settle(_) => ordered.push_back(job),
             Job::Identify(_) => identify = Some(job),
             Job::Forget => forget = true,
         }
@@ -473,7 +509,7 @@ where
                 match jobs.recv_timeout(FOLLOW_STEP) {
                     Ok(job) => job,
                     Err(RecvTimeoutError::Timeout) => {
-                        pending = self.follow_up();
+                        pending = self.follow_up_safely();
                         continue;
                     }
                     Err(RecvTimeoutError::Disconnected) => break,
@@ -488,7 +524,7 @@ where
             for job in in_order(waiting) {
                 if matches!(job, Job::Operation(_)) {
                     // Settles what an earlier operation left, before the clipboard is used.
-                    self.follow_up();
+                    self.follow_up_safely();
                 }
                 if catch_unwind(AssertUnwindSafe(|| self.perform(job))).is_err() {
                     log::error!("the operation failed");
@@ -498,10 +534,42 @@ where
         }
     }
 
+    /// A failure here must not end the worker.
+    fn follow_up_safely(&self) -> bool {
+        catch_unwind(AssertUnwindSafe(|| self.follow_up())).unwrap_or_else(|_| {
+            log::error!("the follow-up of the clipboard failed");
+            false
+        })
+    }
+
     fn follow_up(&self) -> bool {
-        let hands = self.shared.line().hands;
-        let acted = hands != self.shared.clipboard_hands.load(Ordering::Acquire);
-        self.clipboard.follow_up(acted)
+        self.end_stale_wait();
+        let acts = self.shared.line().acts;
+        let acted = acts != self.shared.clipboard_acts.load(Ordering::Acquire);
+        let pending = self.clipboard.follow_up(acted);
+        if !pending {
+            *self.shared.awaited() = None;
+        }
+        pending
+    }
+
+    /// Takes our text off the clipboard once it could arrive somewhere else.
+    fn end_stale_wait(&self) {
+        let mut awaited = self.shared.awaited();
+        let Some(wait) = awaited.as_mut() else {
+            return;
+        };
+        let acts = self.shared.line().acts;
+        let mut moved = self.shared.front.load().id != wait.app;
+        // The field is asked for only after something happened.
+        if !moved && acts != wait.looked && wait.field.is_some() {
+            moved = self.screen.field(SCREEN_LIMIT) != wait.field;
+            wait.looked = acts;
+        }
+        if planner::ends_paste_wait(wait.since.elapsed(), moved, acts != wait.acts) {
+            self.clipboard.end_paste_wait();
+            *awaited = None;
+        }
     }
 
     fn perform(&self, job: Job) {
@@ -509,6 +577,13 @@ where
             Job::Operation(job) => self.operate(&job),
             Job::Identify(serial) => self.identify(serial),
             Job::Forget => self.forget_field(),
+            Job::Settle(done) => {
+                self.follow_up();
+                self.clipboard.end_paste_wait();
+                *self.shared.awaited() = None;
+                // The application may have given up waiting.
+                let _ = done.send(());
+            }
         }
     }
 
@@ -538,6 +613,23 @@ where
             keys: &self.keys,
             shared: &self.shared,
         };
+        // A paste is still awaited in the place it was sent to: the clipboard is in use.
+        if !matches!(job.task, Task::LastWord) {
+            self.end_stale_wait();
+            let young = self
+                .shared
+                .awaited()
+                .as_ref()
+                .map(|wait| wait.since.elapsed() < planner::PASTE_GRACE);
+            match young {
+                Some(true) => return self.refuse(),
+                Some(false) => {
+                    self.clipboard.end_paste_wait();
+                    *self.shared.awaited() = None;
+                }
+                None => {}
+            }
+        }
         match &job.task {
             Task::LastWord => self.last_word(job),
             Task::Selection => self.selection(job),
@@ -641,6 +733,8 @@ where
             // In the VS Code family only the copy tells where the selection is.
             Probe::Text(text) if !vscode => return Probe::Text(text),
             Probe::Empty if app_kind::trusts_empty_selection(&job.app_id) => return Probe::Empty,
+            // Writer shares its identifier with Calc: a selection may not be reported.
+            _ if job.app_id == "org.libreoffice.script" => return Probe::Unavailable,
             // A clicked cell is not selected text.
             _ if app_kind::is_spreadsheet(&job.app_id) => return Probe::Empty,
             _ => {}
@@ -648,7 +742,7 @@ where
         let at = if vscode || job.app == AppKind::Terminal {
             AtCursor::default()
         } else {
-            self.screen.at_cursor(CURSOR_PROOF_UNITS, SCREEN_LIMIT)
+            self.screen.around_cursor(CURSOR_PROOF_UNITS, SCREEN_LIMIT)
         };
         if planner::cursor_without_selection(&at) {
             return Probe::Empty;
@@ -656,8 +750,8 @@ where
         if !self.may_go_on(job) {
             return Probe::NotAsked;
         }
-        let hands = self.shared.line().hands;
-        self.shared.clipboard_hands.store(hands, Ordering::Release);
+        let acts = self.shared.line().acts;
+        self.shared.clipboard_acts.store(acts, Ordering::Release);
         let go_on = || self.may_go_on(job);
         let copied = self.clipboard.copy_selection(&Guarded {
             injector: &self.injector,
@@ -668,7 +762,7 @@ where
             copied,
             planner::CopyFacts {
                 vscode,
-                bare_line_copy: app_kind::copies_line_without_break(&job.app_id),
+                copies_only_selections: app_kind::copies_nothing_without_selection(&job.app_id),
                 selected: at.selected,
             },
         )
@@ -788,8 +882,8 @@ where
         match planner::insert(text.to_owned(), job.app, to, can_type) {
             Plan::TypeOver { out, .. } => self.injector.type_over(erase, &out),
             Plan::Paste { text, .. } => {
-                let hands = self.shared.line().hands;
-                self.shared.clipboard_hands.store(hands, Ordering::Release);
+                let acts = self.shared.line().acts;
+                self.shared.clipboard_acts.store(acts, Ordering::Release);
                 let go_on = || self.may_go_on(job);
                 let injector = Guarded {
                     injector: &self.injector,
@@ -813,6 +907,15 @@ where
                         log::warn!("the application did not take the pasted text");
                         self.shared.forget();
                         self.alert.beep();
+                        let field = self.screen.field(SCREEN_LIMIT);
+                        let acts = self.shared.line().acts;
+                        *self.shared.awaited() = Some(Awaited {
+                            since: Instant::now(),
+                            app: job.app_id.clone(),
+                            field,
+                            acts,
+                            looked: acts,
+                        });
                         return false;
                     }
                 }
@@ -1021,6 +1124,9 @@ mod tests {
         pasted: Mutex<Pasted>,
         /// Saving the clipboard takes so long that the hold ends before the shortcut.
         slow: Mutex<Option<Arc<AtomicBool>>>,
+        /// Something is still awaited; what `follow_up` was told last.
+        waiting: AtomicBool,
+        acted: AtomicBool,
     }
 
     impl Board {
@@ -1032,6 +1138,17 @@ mod tests {
     }
 
     impl Clipboard for Board {
+        fn end_paste_wait(&self) {
+            if self.waiting.swap(false, Ordering::AcqRel) {
+                note(&self.log, "clipboard back");
+            }
+        }
+
+        fn follow_up(&self, user_acted: bool) -> bool {
+            self.acted.store(user_acted, Ordering::Release);
+            self.waiting.load(Ordering::Acquire)
+        }
+
         fn copy_selection(&self, injector: &dyn Injector) -> Copied {
             self.save();
             if !injector.chord(Chord::Copy) {
@@ -1051,6 +1168,8 @@ mod tests {
                     return Pasted::Cancelled;
                 }
                 note(&self.log, format!("pasted {text:?}"));
+                self.waiting
+                    .store(answer == Pasted::NotFetched, Ordering::Release);
             }
             answer
         }
@@ -1108,6 +1227,8 @@ mod tests {
                         }),
                         pasted: Mutex::new(Pasted::Done),
                         slow: Mutex::default(),
+                        waiting: AtomicBool::new(false),
+                        acted: AtomicBool::new(false),
                     },
                     alert: Beeps(log.clone()),
                     keys: Keys {
@@ -1155,6 +1276,7 @@ mod tests {
             *self.worker.screen.at.lock().unwrap() = AtCursor {
                 selected,
                 before: Some(before.into()),
+                after: None,
                 unsure: false,
             };
         }
@@ -1458,9 +1580,11 @@ mod tests {
         );
         pasted(&rig, Pasted::NoClipboard);
         click(&mut rig);
+        // The wait for the first paste is over.
+        age_the_wait(&rig);
         assert_eq!(
             run_selection(&mut rig),
-            ["type 0 пр", "select 2", "release"]
+            ["clipboard back", "type 0 пр", "select 2", "release"]
         );
     }
 
@@ -1468,16 +1592,19 @@ mod tests {
     fn the_clipboard_is_asked_where_accessibility_cannot_be_trusted() {
         let mut rig = Rig::new();
         front(&rig, "com.google.Chrome");
+        // Several lines cannot be the current line.
         click(&mut rig);
-        copies(&rig, Probe::Text("gh".into()), None);
+        copies(&rig, Probe::Text("gh\ngh".into()), None);
         assert_eq!(
             run_selection(&mut rig),
-            ["Copy", "Paste", "pasted \"пр\"", "select 2", "release"]
+            ["Copy", "Paste", "pasted \"пр\\nпр\"", "select 2", "release"]
         );
-        // It may be the line at the cursor, copied with nothing selected.
-        click(&mut rig);
-        copies(&rig, Probe::Text("gh\n".into()), None);
-        assert_eq!(run_selection(&mut rig), ["Copy", "beep", "release"]);
+        // A single line may be the one at the cursor: nothing is reported, so the sound.
+        for line in ["gh", "gh\n"] {
+            click(&mut rig);
+            copies(&rig, Probe::Text(line.into()), None);
+            assert_eq!(run_selection(&mut rig), ["Copy", "beep", "release"]);
+        }
         // Nothing selected anywhere: nothing but the question.
         click(&mut rig);
         copies(&rig, Probe::Empty, None);
@@ -1779,18 +1906,36 @@ mod tests {
     }
 
     #[test]
-    fn a_readable_cursor_without_a_range_means_nothing_is_selected() {
+    fn a_cursor_in_visible_text_means_nothing_is_selected() {
         let mut rig = Rig::new();
-        front(&rig, "md.obsidian");
+        front(&rig, "com.google.Chrome");
         click(&mut rig);
-        rig.shows("gh gh", false);
         copies(&rig, Probe::Text("gh gh".into()), None);
+        rig.shows("gh gh", false);
         assert_eq!(run_selection(&mut rig), ["release"], "no Cmd+C at all");
-        // Nothing readable: a single line may be the one at the cursor.
-        *rig.worker.screen.at.lock().unwrap() = AtCursor::default();
-        assert_eq!(run_selection(&mut rig), ["Copy", "beep", "release"]);
-        // A reported range is a selection.
+        // At the start of the text, and after eight blanks.
+        for before in ["", "        "] {
+            rig.shows(before, false);
+            rig.worker.screen.at.lock().unwrap().after = Some("gh gh".into());
+            assert_eq!(run_selection(&mut rig), ["release"], "{before:?}");
+        }
+        // Nothing reported: a single line is not guessed about, also in an unlisted one.
+        for id in ["com.google.Chrome", "org.example.editor", "md.obsidian"] {
+            front(&rig, id);
+            click(&mut rig);
+            *rig.worker.screen.at.lock().unwrap() = AtCursor::default();
+            assert_eq!(run_selection(&mut rig), ["Copy", "beep", "release"], "{id}");
+        }
+        // A reported range is a selection; so is a copy of an application measured safe.
         rig.shows("", true);
+        assert_eq!(
+            run_selection(&mut rig),
+            ["Copy", "type 0 пр пр", "select 2", "release"]
+        );
+        front(&rig, TEXTEDIT);
+        click(&mut rig);
+        accessibility(&rig, Probe::Unavailable);
+        *rig.worker.screen.at.lock().unwrap() = AtCursor::default();
         assert_eq!(
             run_selection(&mut rig),
             ["Copy", "type 0 пр пр", "select 2", "release"]
@@ -1856,6 +2001,7 @@ mod tests {
             "org.keepassxc.keepassxc",
             "com.philandro.anydesk",
             "com.microsoft.Excel",
+            "com.apple.ScreenSharing",
         ] {
             let mut rig = Rig::new();
             front(&rig, id);
@@ -1885,6 +2031,7 @@ mod tests {
                 Job::Forget => "forget".into(),
                 Job::Identify(serial) => format!("identify {serial}"),
                 Job::Operation(_) => "operation".into(),
+                Job::Settle(_) => "settle".into(),
             })
             .collect();
         assert_eq!(order, ["forget", "operation", "identify 2"]);
@@ -1900,5 +2047,135 @@ mod tests {
         assert!(rig.shared().line().replaced.is_some());
         click(&mut rig);
         assert!(rig.shared().line().replaced.is_none());
+    }
+
+    /// A paste in Chrome that the page did not take; field 1.
+    fn awaiting_a_paste() -> Rig {
+        let mut rig = Rig::new();
+        front(&rig, "com.google.Chrome");
+        focus(&rig, 1);
+        click(&mut rig);
+        selected(&rig, "gh");
+        pasted(&rig, Pasted::NotFetched);
+        assert_eq!(
+            run_selection(&mut rig),
+            ["Paste", "pasted \"пр\"", "beep", "release"]
+        );
+        rig
+    }
+
+    fn followed(rig: &mut Rig) -> Vec<String> {
+        rig.worker.follow_up();
+        rig.work()
+    }
+
+    fn age_the_wait(rig: &Rig) {
+        rig.shared().awaited().as_mut().unwrap().since -= planner::PASTE_GRACE;
+    }
+
+    const BACK: [&str; 1] = ["clipboard back"];
+
+    #[test]
+    fn the_wait_for_a_paste_ends_in_another_application_or_field() {
+        let mut rig = awaiting_a_paste();
+        assert_eq!(followed(&mut rig), Vec::<String>::new());
+        front(&rig, TEXTEDIT);
+        assert_eq!(followed(&mut rig), BACK);
+
+        let mut rig = awaiting_a_paste();
+        click(&mut rig);
+        focus(&rig, 2);
+        assert_eq!(followed(&mut rig), BACK);
+    }
+
+    #[test]
+    fn in_the_same_field_the_wait_ends_at_an_action_after_a_while() {
+        let mut rig = awaiting_a_paste();
+        click(&mut rig);
+        assert_eq!(followed(&mut rig), Vec::<String>::new());
+        age_the_wait(&rig);
+        assert_eq!(followed(&mut rig), BACK);
+    }
+
+    #[test]
+    fn a_trigger_during_the_wait_is_answered() {
+        let mut rig = awaiting_a_paste();
+        click(&mut rig);
+        assert_eq!(run_selection(&mut rig), ["beep", "release"]);
+        age_the_wait(&rig);
+        pasted(&rig, Pasted::Done);
+        assert_eq!(
+            run_selection(&mut rig),
+            [
+                "clipboard back",
+                "Paste",
+                "pasted \"пр\"",
+                "select 2",
+                "release"
+            ]
+        );
+    }
+
+    #[test]
+    fn quitting_puts_the_clipboard_back() {
+        let mut rig = awaiting_a_paste();
+        let (done, settled) = mpsc::channel();
+        rig.worker.perform(Job::Settle(done));
+        assert!(settled.try_recv().is_ok());
+        assert_eq!(rig.work(), BACK);
+    }
+
+    #[test]
+    fn any_key_or_change_of_application_counts_as_an_action_of_the_user() {
+        let mut rig = Rig::new();
+        front(&rig, "com.google.Chrome");
+        click(&mut rig);
+        assert_eq!(run_selection(&mut rig), ["Copy", "release"]);
+        let acted = |rig: &Rig| {
+            rig.worker.follow_up();
+            rig.worker.clipboard.acted.load(Ordering::Acquire)
+        };
+        assert!(!acted(&rig), "the trigger itself is not one");
+        rig.typed(&[5]);
+        assert!(acted(&rig), "a letter");
+        for event in [InputEvent::FocusChanged, InputEvent::Interrupted] {
+            click(&mut rig);
+            run_selection(&mut rig);
+            rig.engine.handle(&event, false);
+            assert!(acted(&rig), "{event:?}");
+        }
+    }
+
+    #[test]
+    fn esc_closes_the_panel_and_is_not_passed_on() {
+        let mut rig = Rig::new();
+        let closed = Arc::new(AtomicU32::new(0));
+        let count = closed.clone();
+        rig.engine.close_panel = Box::new(move || {
+            count.fetch_add(1, Ordering::AcqRel);
+        });
+        let key = |code, mods| InputEvent::Key {
+            stroke: KeyStroke {
+                code,
+                mods,
+                layout: EN,
+            },
+            class: KeyClass::Reset,
+            t_ns: 0,
+        };
+        let plain = Mods::default();
+        let option = Mods {
+            option: true,
+            ..plain
+        };
+        assert!(
+            !rig.engine.closes_panel(&key(ESCAPE_CODE, plain)),
+            "no panel"
+        );
+        rig.shared().panel_shown.store(true, Ordering::Release);
+        assert!(!rig.engine.closes_panel(&key(36, plain)), "another key");
+        assert!(!rig.engine.closes_panel(&key(ESCAPE_CODE, option)));
+        assert!(rig.engine.closes_panel(&key(ESCAPE_CODE, plain)));
+        assert_eq!(closed.load(Ordering::Acquire), 1);
     }
 }

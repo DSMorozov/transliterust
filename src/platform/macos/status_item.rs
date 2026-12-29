@@ -77,6 +77,11 @@ fn show_icon(item: &NSStatusItem, state: IconState, mtm: MainThreadMarker) {
     button.setToolTip(Some(&description));
 }
 
+/// Name of the notification that asks for the panel to be closed. Posted on the main thread
+/// when the event tap saw Esc while the panel was shown: the panel itself gets no keys when
+/// the system did not activate the application.
+pub const CLOSE_PANEL: &str = "local.transliterust.closePanel";
+
 /// Whether closing the panel must bring the previous application back: not if the user
 /// has already gone elsewhere.
 fn should_give_back(front: Option<i32>, own: i32) -> bool {
@@ -106,6 +111,12 @@ define_class!(
         #[unsafe(method(togglePanel:))]
         fn toggle_panel(&self, _sender: Option<&AnyObject>) {
             self.toggle();
+        }
+
+        #[unsafe(method(closePanel:))]
+        fn close_panel(&self, _notification: &NSNotification) {
+            // SAFETY: the sender argument is nil. Does nothing if the panel is closed.
+            unsafe { self.ivars().popover.performClose(None) };
         }
 
         #[unsafe(method(panelClosed:))]
@@ -149,6 +160,10 @@ impl ToggleTarget {
             application.activateIgnoringOtherApps(true);
         }
         popover.showRelativeToRect_ofView_preferredEdge(button.bounds(), &button, NSRectEdge::MinY);
+        // The system may decline the activation; the key window still takes Esc then.
+        if let Some(window) = panel.view().window() {
+            window.makeKeyWindow();
+        }
     }
 }
 
@@ -213,6 +228,12 @@ impl MenuBar {
                 sel!(panelClosed:),
                 Some(NSPopoverDidCloseNotification),
                 Some(&target.ivars().popover),
+            );
+            NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
+                &target,
+                sel!(closePanel:),
+                Some(&NSString::from_str(CLOSE_PANEL)),
+                None,
             );
         }
 

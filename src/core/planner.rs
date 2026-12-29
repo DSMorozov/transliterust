@@ -3,6 +3,8 @@
 //! [`plan`] is the last word; the selection goes through [`selected_text`],
 //! [`replace_selection`] and, for the turn back, [`turn_back`].
 
+use std::time::Duration;
+
 use crate::core::layout_map::{LayoutMap, LayoutPair};
 use crate::core::types::{
     AppKind, AtCursor, Copied, KeyStroke, LayoutId, LineSnapshot, OutChar, Plan, Probe, SPACE_CODE,
@@ -29,29 +31,31 @@ pub fn plan(line: &LineSnapshot, _app: AppKind, selection: Probe, pair: &LayoutP
 pub struct CopyFacts {
     /// An editor of the VS Code family: only its editor copies carry a note.
     pub vscode: bool,
-    /// Copies the current line without a line break when nothing is selected.
-    pub bare_line_copy: bool,
+    /// Measured to copy nothing when nothing is selected.
+    pub copies_only_selections: bool,
     /// Accessibility reports a selected range, so the copy is that selection.
     pub selected: bool,
 }
 
-/// Whether the text at the cursor shows that nothing is selected: a cursor without a range and
-/// visible text before it. Hidden input fields (web editors, canvas documents) report nothing
-/// or only blanks, which proves nothing.
+/// Whether the text around the cursor shows that nothing is selected: a cursor without a range
+/// in a field with visible text. Hidden input fields (web editors, canvas documents) report
+/// nothing or only blanks, which proves nothing.
 pub fn cursor_without_selection(at: &AtCursor) -> bool {
-    !at.selected
-        && at.before.as_deref().is_some_and(|text| {
+    let visible = |text: &Option<String>| {
+        text.as_deref().is_some_and(|text| {
             text.chars()
                 .any(|c| !c.is_whitespace() && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{feff}'))
         })
+    };
+    !at.selected && (visible(&at.before) || visible(&at.after))
 }
 
 /// What is really selected, from the copy made with Cmd+C. `Unavailable` asks for the sound.
 ///
-/// Many editors copy the whole line when nothing is selected. Without proof of a selection, a
-/// single line that ends in a line break (or, in some, any single line) may be that line: it is
-/// left alone. In the VS Code family a copy without the editor note comes from the terminal or
-/// another place where pasting would not replace it.
+/// Many editors copy the current line when nothing is selected, with or without its line break.
+/// A single line is therefore a selection only with proof: the editor's note, a reported range,
+/// or an application measured not to copy lines. In the VS Code family a copy without the
+/// editor note comes from the terminal or another place where pasting would not replace it.
 pub fn selected_text(copied: Copied, facts: CopyFacts) -> Probe {
     let Probe::Text(text) = copied.probe else {
         return copied.probe;
@@ -67,14 +71,21 @@ pub fn selected_text(copied: Copied, facts: CopyFacts) -> Probe {
     if facts.vscode {
         return Probe::Unavailable;
     }
-    let line = text.strip_suffix(['\n', '\r']).unwrap_or(&text);
-    let line = line.strip_suffix('\r').unwrap_or(line);
-    let one_line = !line.contains(['\n', '\r']);
-    let has_break = line.len() < text.len();
-    if !facts.selected && one_line && (has_break || facts.bare_line_copy) {
+    let one_line = !text.trim_end_matches(['\n', '\r']).contains(['\n', '\r']);
+    if one_line && !facts.selected && !facts.copies_only_selections {
         return Probe::Unavailable;
     }
     Probe::Text(text)
+}
+
+/// Time a late paste is waited for in the same place, whatever the user does.
+pub const PASTE_GRACE: Duration = Duration::from_secs(2);
+
+/// Whether the wait for a late paste ends, and the user's clipboard comes back: at once in
+/// another application or field, where our text must not arrive; otherwise at the first key or
+/// click once `PASTE_GRACE` is over.
+pub fn ends_paste_wait(age: Duration, moved: bool, acted: bool) -> bool {
+    moved || (acted && age >= PASTE_GRACE)
 }
 
 /// The terminal rule, the one place to change after further measurements: in which terminals
@@ -410,6 +421,7 @@ mod tests {
         AtCursor {
             selected,
             before: before.map(str::to_owned),
+            after: None,
             unsure: false,
         }
     }
@@ -581,32 +593,29 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_that_may_be_the_current_line_is_not_a_selection() {
-        let plain = CopyFacts::default();
+    fn a_single_copied_line_needs_proof_of_a_selection() {
+        let unknown = CopyFacts::default();
         let vscode = CopyFacts {
             vscode: true,
-            ..plain
+            ..unknown
         };
-        let bare = CopyFacts {
-            bare_line_copy: true,
-            ..plain
+        let measured = CopyFacts {
+            copies_only_selections: true,
+            ..unknown
+        };
+        let proven = CopyFacts {
+            selected: true,
+            ..unknown
         };
         let is = |text: &str, note, facts| selected_text(copied(text, note), facts);
         let text = |t: &str| Probe::Text(t.into());
-        // A line with its break may be the line at the cursor, in any application.
-        assert_eq!(is("gh gh\n", None, plain), Probe::Unavailable);
-        assert_eq!(is("gh gh\r\n", None, plain), Probe::Unavailable);
-        assert_eq!(is("\n", None, plain), Probe::Empty);
-        assert_eq!(is("gh", None, plain), text("gh"));
-        assert_eq!(is("gh\ngh", None, plain), text("gh\ngh"));
-        // Some copy the line without its break.
-        assert_eq!(is("gh", None, bare), Probe::Unavailable);
-        // A reported selected range is proof.
-        let proven = CopyFacts {
-            selected: true,
-            ..bare
-        };
-        assert_eq!(is("gh\n", None, proven), text("gh\n"));
+        for line in ["gh", "gh gh\n", "gh gh\r\n"] {
+            assert_eq!(is(line, None, unknown), Probe::Unavailable, "{line:?}");
+            assert_eq!(is(line, None, measured), text(line));
+            assert_eq!(is(line, None, proven), text(line));
+        }
+        assert_eq!(is("\n", None, unknown), Probe::Empty);
+        assert_eq!(is("gh\ngh", None, unknown), text("gh\ngh"));
         // VS Code: only an editor copy, which says so itself.
         assert_eq!(is("gh\n", Some(false), vscode), text("gh\n"));
         assert_eq!(is("a\nb\n", Some(true), vscode), Probe::Empty);
@@ -615,12 +624,25 @@ mod tests {
     }
 
     #[test]
-    fn only_a_cursor_with_visible_text_before_it_proves_no_selection() {
+    fn visible_text_on_either_side_of_a_cursor_proves_no_selection() {
         assert!(cursor_without_selection(&at(Some("ab "), false)));
         assert!(!cursor_without_selection(&at(Some("ab"), true)));
-        for before in [None, Some(""), Some(" \n"), Some("\u{200b}")] {
+        for before in [None, Some(""), Some("        "), Some("\u{200b}")] {
             assert!(!cursor_without_selection(&at(before, false)), "{before:?}");
+            // At the start of the text, or after blanks: the text behind the cursor tells.
+            let mut behind = at(before, false);
+            behind.after = Some("ab".into());
+            assert!(cursor_without_selection(&behind), "{before:?}");
         }
+    }
+
+    #[test]
+    fn a_late_paste_is_not_waited_for_elsewhere() {
+        let soon = Duration::from_millis(100);
+        assert!(ends_paste_wait(soon, true, false));
+        assert!(!ends_paste_wait(soon, false, true));
+        assert!(ends_paste_wait(PASTE_GRACE, false, true));
+        assert!(!ends_paste_wait(PASTE_GRACE * 4, false, false));
     }
 
     #[test]

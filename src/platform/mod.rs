@@ -54,6 +54,11 @@ pub trait ScreenReader {
     /// Reads at most `units` UTF-16 units before the cursor.
     fn at_cursor(&self, units: usize, limit: Duration) -> AtCursor;
 
+    /// Like `at_cursor`, with the text after the cursor as well.
+    fn around_cursor(&self, units: usize, limit: Duration) -> AtCursor {
+        self.at_cursor(units, limit)
+    }
+
     /// The focused input field; `None` if it cannot be identified in time.
     fn field(&self, _limit: Duration) -> Option<FieldId> {
         None
@@ -63,6 +68,9 @@ pub trait ScreenReader {
 pub trait Clipboard {
     fn copy_selection(&self, injector: &dyn Injector) -> Copied;
     fn paste(&self, text: &str, injector: &dyn Injector) -> Pasted;
+
+    /// Stops waiting for a late paste and puts the user's clipboard back.
+    fn end_paste_wait(&self) {}
 
     /// Carries on a late copy or paste for a moment; true while something is still awaited.
     /// `user_acted`: the user has since clicked or used a shortcut, so a change of the

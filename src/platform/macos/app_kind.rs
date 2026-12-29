@@ -76,9 +76,18 @@ pub fn is_vscode_family(bundle_id: &str) -> bool {
     VSCODE_FAMILY.contains(&bundle_id)
 }
 
-/// Copies the current line, without a line break, when nothing is selected.
-pub fn copies_line_without_break(bundle_id: &str) -> bool {
-    bundle_id == "md.obsidian"
+/// Applications measured to copy nothing on Cmd+C when nothing is selected
+/// (artifacts/03-s0-results.md). Only here may a single copied line count as a selection when
+/// neither Accessibility nor the editor's own note proves one. Unknown applications are not
+/// guessed about: add one only after measuring it.
+const COPIES_NOTHING_WITHOUT_SELECTION: &[&str] = &[
+    "com.apple.TextEdit",
+    "com.apple.Terminal",
+    "com.mitchellh.ghostty",
+];
+
+pub fn copies_nothing_without_selection(bundle_id: &str) -> bool {
+    COPIES_NOTHING_WITHOUT_SELECTION.contains(&bundle_id)
 }
 
 /// Password managers, and remote desktops where Cmd+C reaches the other computer as an
@@ -96,6 +105,7 @@ const NEVER_COPY: &[&str] = &[
     "com.realvnc.vncviewer",
     "com.parallels.desktop.console",
     "com.vmware.fusion",
+    "com.apple.ScreenSharing",
 ];
 
 pub fn never_copies(bundle_id: &str) -> bool {
