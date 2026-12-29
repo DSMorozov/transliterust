@@ -176,6 +176,22 @@ pub fn turn_back(new: &str, app: AppKind, at: &AtCursor) -> Option<usize> {
     }
 }
 
+/// Whether `word`, remembered for a field that was left, stands right before the cursor as a
+/// word of its own. Nothing but a positive match counts.
+pub fn recalls(word: &str, at: &AtCursor) -> bool {
+    if at.selected || word.is_empty() {
+        return false;
+    }
+    let Some(before) = at.before.as_deref() else {
+        return false;
+    };
+    let word = comparable(word);
+    comparable(before).strip_suffix(&word).is_some_and(|rest| {
+        word.starts_with(char::is_whitespace)
+            || rest.chars().next_back().is_none_or(char::is_whitespace)
+    })
+}
+
 /// Whether the text at the cursor is compared with the remembered word before erasing.
 /// Terminals and code editors do not correct typed text, and what they report through
 /// Accessibility is not the line being typed.
@@ -625,5 +641,19 @@ mod tests {
             turn_back("ab ", AppKind::Terminal, &at(Some("$"), false)),
             Some(3)
         );
+    }
+
+    #[test]
+    fn a_word_is_recalled_only_when_it_stands_before_the_cursor() {
+        for before in ["gh", "x gh", "x\nGh"] {
+            assert!(recalls("gh", &at(Some(before), false)), "{before:?}");
+        }
+        for before in ["", "g", "gh ", "laugh", "(gh", "gh."] {
+            assert!(!recalls("gh", &at(Some(before), false)), "{before:?}");
+        }
+        assert!(recalls("“a ", &at(Some("b \"a\u{a0}"), false)));
+        assert!(!recalls("gh", &at(None, false)));
+        assert!(!recalls("gh", &at(Some("gh"), true)));
+        assert!(!recalls("", &at(Some("gh"), false)));
     }
 }

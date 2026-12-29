@@ -51,6 +51,9 @@ const IDLE_CODES: [u16; 4] = [64, 79, 80, 90];
 const CONTROL_CURSOR_CODES: [u16; 7] = [0, 11, 14, 3, 4, 45, 35];
 /// Z, X, V: with Command they leave the cursor at the end of text that was not typed.
 const EDIT_CODES: [u16; 3] = [6, 7, 9];
+/// Tab, the key above it (two codes by keyboard type) and Space: with Command they switch to
+/// another application or window.
+const SWITCH_CODES: [u16; 4] = [48, 50, 10, 49];
 /// Longest string of an event that is kept, in UTF-16 units.
 pub(crate) const MAX_TEXT_UNITS: usize = 64;
 /// Keys that move the cursor or erase after it: Home, Page Up, forward delete, End, Page
@@ -771,6 +774,9 @@ fn classify(key: &UserKey, text: &[u16], expected: Option<char>, replayed: bool)
         return KeyClass::Unseen;
     }
     if is_shortcut(key) {
+        if has(key, CGEventFlags::MaskCommand) && SWITCH_CODES.contains(&key.code) {
+            return KeyClass::Switch;
+        }
         let moves = has(key, CGEventFlags::MaskControl) && CONTROL_CURSOR_CODES.contains(&key.code);
         let edits = has(key, CGEventFlags::MaskCommand) && EDIT_CODES.contains(&key.code);
         return if moves || edits {
@@ -1021,6 +1027,9 @@ mod tests {
             KeyClass::Reset
         );
         assert_eq!(class(17, CGEventFlags::MaskCommand, "t"), KeyClass::Reset);
+        for code in SWITCH_CODES {
+            assert_eq!(class(code, CGEventFlags::MaskCommand, ""), KeyClass::Switch);
+        }
         // Paste, undo, cut and the Control cursor keys leave the cursor beside other text.
         for code in EDIT_CODES {
             assert_eq!(

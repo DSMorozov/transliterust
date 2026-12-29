@@ -8,6 +8,11 @@
 //! A trigger does one of three things: converts the last word (the last thing the user did was
 //! typing), converts the selection (after a click, cursor key or shortcut), or turns the
 //! replaced selection back (nothing happened since it was replaced).
+//!
+//! A click or a switch of window does not lose the typed word in ordinary applications and
+//! browsers: it is kept for the field it was typed in ([`FieldMemory`]). When nothing is
+//! selected, it is converted if the same field has it right before the cursor. The field is
+//! identified by the worker when a word starts.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,16 +23,17 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 
+use crate::core::field_memory::FieldMemory;
 use crate::core::hotkey::DoubleTap;
 use crate::core::layout_map::{LayoutMap, LayoutPair};
 use crate::core::planner;
 use crate::core::settings::Settings;
 use crate::core::typed_line::TypedLine;
 use crate::core::types::{
-    AppKind, AtCursor, Chord, EditState, InputEvent, KeyStroke, LayoutId, LineSnapshot, OutChar,
-    Pasted, Plan, Probe,
+    AppKind, AtCursor, Chord, EditState, FieldId, InputEvent, KeyClass, KeyStroke, LayoutId,
+    LineSnapshot, OutChar, Pasted, Plan, Probe,
 };
-use crate::platform::macos::app_kind::{corrects_text, trusts_empty_selection};
+use crate::platform::macos::app_kind::{corrects_text, keeps_memory, trusts_empty_selection};
 use crate::platform::{Alert, Clipboard, Injector, LayoutProvider, ScreenReader, SelectionReader};
 
 /// Longest wait for the system to report the new layout.
@@ -59,6 +65,19 @@ pub struct Line {
     /// The last replaced selection and the value of `events` at that time: while nothing
     /// happens, a trigger turns it back.
     replaced: Option<(u64, Replaced)>,
+    /// Counts the times the line was ended, so that a late identification is not applied to
+    /// another line.
+    serial: u64,
+    /// The field the line is typed in, if it was identified.
+    field: Option<FieldId>,
+    memory: FieldMemory<Remembered>,
+}
+
+/// What is kept for a field that was left.
+#[derive(Clone, Debug)]
+enum Remembered {
+    Word(LineSnapshot),
+    Replaced(Replaced),
 }
 
 /// Text that was put in place of other text, the unit a second trigger turns back.
@@ -72,13 +91,64 @@ struct Replaced {
 
 impl Line {
     fn apply(&mut self, event: &InputEvent, app: AppKind) {
+        match event {
+            InputEvent::MouseDown { .. }
+            | InputEvent::FocusChanged
+            | InputEvent::Key {
+                class: KeyClass::Switch,
+                ..
+            } => self.park(),
+            // Keys were possibly missed, or must not be kept.
+            InputEvent::Interrupted => self.memory.clear(),
+            _ => {}
+        }
         if !matches!(
             event,
             InputEvent::LeftShift { .. } | InputEvent::OtherModifier { .. }
         ) {
             self.events += 1;
+            let typing = matches!(
+                event,
+                InputEvent::Key {
+                    class: KeyClass::Character | KeyClass::Space | KeyClass::Backspace,
+                    ..
+                }
+            );
+            if !typing {
+                self.serial += 1;
+                self.field = None;
+            }
         }
         self.typed.on_event(event, app);
+    }
+
+    /// Keeps what a second trigger would act on for the field that is being left.
+    fn park(&mut self) {
+        let Some(field) = self.field else {
+            return;
+        };
+        let content = match &self.replaced {
+            Some((at, replaced)) if *at == self.events => {
+                // Longer text cannot be turned back anyway.
+                planner::backspaces(&replaced.new).map(|_| Remembered::Replaced(replaced.clone()))
+            }
+            _ => {
+                let line = self.typed.snapshot();
+                (!line.last_word().is_empty()).then_some(Remembered::Word(line))
+            }
+        };
+        if let Some(content) = content {
+            self.memory.put(field, content, Instant::now());
+        }
+    }
+
+    /// Drops the current line only, not what is kept for other fields.
+    fn drop_current(&mut self) {
+        self.events += 1;
+        self.serial += 1;
+        self.field = None;
+        self.typed
+            .on_event(&InputEvent::Interrupted, AppKind::Ordinary);
     }
 }
 
@@ -97,16 +167,31 @@ impl Shared {
         self.line.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Drops the remembered line.
+    /// Drops the fields left too long ago.
+    pub fn expire(&self) {
+        self.line().memory.expire(Instant::now());
+    }
+
+    /// Drops the remembered line and everything kept for other fields.
     pub fn forget(&self) {
         self.line()
             .apply(&InputEvent::Interrupted, AppKind::Ordinary);
     }
 }
 
+/// Work handed from the tap thread to the worker.
+#[derive(Debug)]
+pub enum Job {
+    Operation(Box<Operation>),
+    /// A word was started: identify the field of line `serial`.
+    Identify(u64),
+    /// The text of the focused field was edited: what is kept for it no longer holds.
+    Forget,
+}
+
 /// One trigger, as it was seen on the tap thread.
 #[derive(Debug)]
-pub struct Job {
+pub struct Operation {
     line: LineSnapshot,
     events: u64,
     app: AppKind,
@@ -165,6 +250,12 @@ impl<L: LayoutProvider> Engine<L> {
         };
         let mut line = self.shared.line();
         line.apply(seen, front.kind);
+        if settings.enabled
+            && !settings.excluded_apps.contains(&front.id)
+            && keeps_memory(&front.id)
+        {
+            self.follow(seen, &line);
+        }
         if !fired || replayed {
             return false;
         }
@@ -196,7 +287,7 @@ impl<L: LayoutProvider> Engine<L> {
             return false;
         };
         self.shared.busy.store(true, Ordering::Release);
-        let job = Job {
+        let job = Job::Operation(Box::new(Operation {
             line: snapshot,
             events: line.events,
             app: front.kind,
@@ -205,12 +296,28 @@ impl<L: LayoutProvider> Engine<L> {
             current,
             task,
             started: Instant::now(),
-        };
+        }));
         let sent = self.jobs.send(job).is_ok();
         if !sent {
             self.shared.busy.store(false, Ordering::Release);
         }
         sent
+    }
+
+    /// Asks the worker for what the memory of fields needs after this event.
+    fn follow(&self, event: &InputEvent, line: &Line) {
+        let InputEvent::Key { class, .. } = event else {
+            return;
+        };
+        let job = match class {
+            KeyClass::Character if line.typed.starts_word() => Job::Identify(line.serial),
+            // An edit, or erasing what was typed before the field was left.
+            KeyClass::Reset | KeyClass::Unseen if !line.memory.is_empty() => Job::Forget,
+            KeyClass::Backspace if line.typed.is_empty() && !line.memory.is_empty() => Job::Forget,
+            _ => return,
+        };
+        // A lost worker is noticed at the next trigger.
+        let _ = self.jobs.send(job);
     }
 }
 
@@ -318,18 +425,47 @@ where
     }
 
     fn perform(&self, job: Job) {
+        match job {
+            Job::Operation(job) => self.operate(&job),
+            Job::Identify(serial) => self.identify(serial),
+            Job::Forget => self.forget_field(),
+        }
+    }
+
+    fn identify(&self, serial: u64) {
+        let field = self.screen.field(SCREEN_LIMIT);
+        let mut line = self.shared.line();
+        if line.serial == serial {
+            line.field = field;
+            // What is being typed now replaces what was kept for this field.
+            if let Some(field) = field {
+                line.memory.remove(field);
+            }
+        }
+    }
+
+    fn forget_field(&self) {
+        let field = self.screen.field(SCREEN_LIMIT);
+        let memory = &mut self.shared.line().memory;
+        match field {
+            Some(field) => memory.remove(field),
+            None => memory.clear(),
+        }
+    }
+
+    fn operate(&self, job: &Operation) {
         let _finish = Finish {
             keys: &self.keys,
             shared: &self.shared,
         };
         match &job.task {
-            Task::LastWord => self.last_word(&job),
-            Task::Selection => self.selection(&job),
-            Task::TurnBack(replaced) => self.turn_back(&job, replaced),
+            Task::LastWord => self.last_word(job),
+            Task::Selection => self.selection(job),
+            Task::TurnBack(replaced) => self.turn_back(job, replaced),
         }
     }
 
-    fn last_word(&self, job: &Job) {
+    fn last_word(&self, job: &Operation) {
         let mut plan = planner::plan(&job.line, job.app, Probe::NotAsked, &job.pair);
         if let Plan::TypeOver { erase, .. } = plan
             && planner::reads_screen(job.app)
@@ -354,13 +490,13 @@ where
         self.switch(to);
     }
 
-    fn at_cursor(&self, job: &Job, units: usize) -> AtCursor {
+    fn at_cursor(&self, job: &Operation, units: usize) -> AtCursor {
         let mut at = self.screen.at_cursor(units, SCREEN_LIMIT);
         at.unsure |= corrects_text(&job.app_id);
         at
     }
 
-    fn selection(&self, job: &Job) {
+    fn selection(&self, job: &Operation) {
         // A delayed worker does not even send Cmd+C.
         if job.started.elapsed() > MAX_AGE || !self.may_go_on(job) {
             return;
@@ -382,7 +518,8 @@ where
             Probe::Text(text) => text,
             // Too long, not text, or the clipboard may not be used.
             Probe::Unavailable => return self.refuse(),
-            Probe::Empty | Probe::NotAsked => return,
+            Probe::Empty => return self.recall(job),
+            Probe::NotAsked => return,
         };
         let Some(converted) = job.pair.convert_text(&selected, job.current) else {
             return;
@@ -430,7 +567,7 @@ where
         }
     }
 
-    fn turn_back(&self, job: &Job, last: &Replaced) {
+    fn turn_back(&self, job: &Operation, last: &Replaced) {
         if job.started.elapsed() > MAX_AGE || !self.may_go_on(job) {
             return;
         }
@@ -446,6 +583,10 @@ where
         let Some(erase) = planner::turn_back(&last.new, job.app, &at) else {
             return;
         };
+        self.swap_back(job, last, erase, to);
+    }
+
+    fn swap_back(&self, job: &Operation, last: &Replaced, erase: usize, to: &LayoutMap) {
         if self.put(job, erase, &last.old, to) {
             let replaced = Replaced {
                 old: last.new.clone(),
@@ -457,9 +598,72 @@ where
         }
     }
 
+    /// Nothing is selected: converts what was typed in this field before it was left, if it
+    /// still stands before the cursor. In every other case nothing is changed.
+    fn recall(&self, job: &Operation) {
+        if !keeps_memory(&job.app_id) || self.shared.line().memory.is_empty() {
+            return;
+        }
+        let Some(field) = self.screen.field(SCREEN_LIMIT) else {
+            return;
+        };
+        let remembered = self.shared.line().memory.get(field, Instant::now());
+        match remembered {
+            Some(Remembered::Word(line)) => self.recall_word(job, field, &line),
+            Some(Remembered::Replaced(last)) => {
+                let (Some(to), Some(erase)) =
+                    (job.pair.get(last.from), planner::backspaces(&last.new))
+                else {
+                    return;
+                };
+                if self.stands_before_cursor(job, &last.new) && self.may_go_on(job) {
+                    self.shared.line().memory.remove(field);
+                    self.swap_back(job, &last, erase, to);
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn recall_word(&self, job: &Operation, field: FieldId, line: &LineSnapshot) {
+        let plan = planner::plan(line, job.app, Probe::NotAsked, &job.pair);
+        let Plan::TypeOver { erase, out, to } = plan else {
+            return;
+        };
+        let word = line.last_word();
+        let shown: String = word
+            .iter()
+            .map(|key| job.pair.render(std::slice::from_ref(key), key.layout))
+            .collect();
+        if !self.stands_before_cursor(job, &shown) || !self.may_go_on(job) {
+            return;
+        }
+        self.injector.type_over(erase, &out);
+        log::info!("replaced {erase} characters of a field that was left");
+        {
+            let mut line = self.shared.line();
+            line.memory.remove(field);
+            if line.events == job.events {
+                let new: Vec<KeyStroke> = word
+                    .iter()
+                    .map(|&key| KeyStroke { layout: to, ..key })
+                    .collect();
+                line.typed.restore(&new);
+                line.field = Some(field);
+            }
+        }
+        self.switch(to);
+    }
+
+    /// One unit more than the text is read, to see that it does not end a longer word.
+    fn stands_before_cursor(&self, job: &Operation, text: &str) -> bool {
+        let at = self.at_cursor(job, text.encode_utf16().count() + 1);
+        planner::recalls(text, &at)
+    }
+
     /// Erases `erase` characters and puts `text` in place of them or of the selection, typed
     /// or pasted. True if it was done.
-    fn put(&self, job: &Job, erase: usize, text: &str, to: &LayoutMap) -> bool {
+    fn put(&self, job: &Operation, erase: usize, text: &str, to: &LayoutMap) -> bool {
         if !self.may_go_on(job) {
             return false;
         }
@@ -493,13 +697,13 @@ where
     }
 
     /// Nothing happened since the trigger.
-    fn unchanged(&self, job: &Job) -> bool {
+    fn unchanged(&self, job: &Operation) -> bool {
         self.shared.line().events == job.events
     }
 
     /// Asked before every step of a long operation: the user's keys are still held, so that
     /// none of them can get ahead, and nothing else happened.
-    fn may_go_on(&self, job: &Job) -> bool {
+    fn may_go_on(&self, job: &Operation) -> bool {
         self.keys.extend(SELECTION_HOLD) && self.unchanged(job)
     }
 
@@ -509,24 +713,33 @@ where
     }
 
     /// Remembers the replaced selection as the unit to turn back, then switches the layout.
-    fn finish(&self, job: &Job, replaced: Replaced) {
+    fn finish(&self, job: &Operation, replaced: Replaced) {
         log::info!(
             "replaced a selection in {:.1} ms",
             job.started.elapsed().as_secs_f64() * 1000.0
         );
         let to = replaced.to;
+        let field = keeps_memory(&job.app_id)
+            .then(|| self.screen.field(SCREEN_LIMIT))
+            .flatten();
         {
             let mut line = self.shared.line();
             let unchanged = line.events == job.events;
             line.typed.lose();
             // A click during the operation: the cursor may be anywhere.
             line.replaced = unchanged.then_some((job.events, replaced));
+            if unchanged {
+                line.field = field;
+                if let Some(field) = field {
+                    line.memory.remove(field);
+                }
+            }
         }
         self.switch(to);
     }
 
     /// Updates the line with our own replacement, which the tap does not report.
-    fn record(&self, job: &Job, to: LayoutId) {
+    fn record(&self, job: &Operation, to: LayoutId) {
         let new: Vec<KeyStroke> = job
             .line
             .last_word()
@@ -537,7 +750,7 @@ where
         if line.events == job.events {
             line.typed.replace_tail(new.len(), &new);
         } else {
-            line.apply(&InputEvent::Interrupted, job.app);
+            line.drop_current();
         }
     }
 
@@ -648,12 +861,17 @@ mod tests {
     }
 
     struct Screen {
+        field: Mutex<Option<FieldId>>,
         at: Mutex<AtCursor>,
         selected: Mutex<Probe>,
         label: Mutex<Option<String>>,
     }
 
     impl ScreenReader for Screen {
+        fn field(&self, _limit: Duration) -> Option<FieldId> {
+            *self.field.lock().unwrap()
+        }
+
         fn at_cursor(&self, _units: usize, _limit: Duration) -> AtCursor {
             self.at.lock().unwrap().clone()
         }
@@ -731,6 +949,7 @@ mod tests {
                         fail: false,
                     },
                     screen: Screen {
+                        field: Mutex::default(),
                         at: Mutex::default(),
                         selected: Mutex::new(Probe::Empty),
                         label: Mutex::default(),
@@ -957,9 +1176,14 @@ mod tests {
         let mut rig = Rig::new();
         rig.typed(&[5]);
         assert!(rig.trigger());
-        let mut job = rig.jobs.try_recv().unwrap();
+        let mut job = std::iter::from_fn(|| rig.jobs.try_recv().ok())
+            .find_map(|job| match job {
+                Job::Operation(operation) => Some(operation),
+                _ => None,
+            })
+            .unwrap();
         job.started -= MAX_AGE + Duration::from_millis(1);
-        rig.worker.perform(job);
+        rig.worker.operate(&job);
         assert_eq!(rig.work(), ["release"]);
     }
 
@@ -1226,5 +1450,173 @@ mod tests {
             assert!(rig.trigger());
             assert_eq!(rig.work(), expected, "{id}");
         }
+    }
+
+    fn focus(rig: &Rig, element: u64) {
+        *rig.worker.screen.field.lock().unwrap() = Some(FieldId {
+            pid: 1,
+            window: 1,
+            element,
+        });
+    }
+
+    fn key_of(rig: &mut Rig, class: KeyClass) {
+        let stroke = KeyStroke {
+            code: 48,
+            mods: Mods::default(),
+            layout: EN,
+        };
+        let event = InputEvent::Key {
+            stroke,
+            class,
+            t_ns: 0,
+        };
+        rig.engine.handle(&event, false);
+        rig.work();
+    }
+
+    /// Types "gh " in field 1 of `id`; the worker identifies the field.
+    fn typed_in_field(id: &str) -> Rig {
+        let mut rig = Rig::new();
+        front(&rig, id);
+        focus(&rig, 1);
+        rig.typed(&[5, 4, SPACE]);
+        assert_eq!(rig.work(), Vec::<String>::new(), "no keys are released");
+        rig
+    }
+
+    const RECALLED: [&str; 3] = ["type 3 пр ", "select 2", "release"];
+
+    #[test]
+    fn a_click_keeps_the_word_of_the_field() {
+        let mut rig = typed_in_field(TEXTEDIT);
+        click(&mut rig);
+        rig.shows("a gh ", false);
+        assert_eq!(run_selection(&mut rig), RECALLED);
+        // It is the current line again, and survives the next click too.
+        click(&mut rig);
+        rig.shows("a пр ", false);
+        assert_eq!(
+            run_selection(&mut rig),
+            ["type 3 gh ", "select 1", "release"]
+        );
+    }
+
+    #[test]
+    fn switching_away_and_back_keeps_the_word() {
+        let mut rig = typed_in_field("com.google.Chrome");
+        key_of(&mut rig, KeyClass::Switch);
+        rig.engine.handle(&InputEvent::FocusChanged, false);
+        // Another application, with a word of its own.
+        front(&rig, TEXTEDIT);
+        focus(&rig, 2);
+        rig.typed(&[11]);
+        rig.work();
+        front(&rig, "com.google.Chrome");
+        rig.engine.handle(&InputEvent::FocusChanged, false);
+        focus(&rig, 1);
+        rig.shows("gh ", false);
+        assert_eq!(
+            run_selection(&mut rig),
+            ["Copy", "type 3 пр ", "select 2", "release"]
+        );
+    }
+
+    #[test]
+    fn nothing_without_the_same_field_and_the_same_text() {
+        let mut rig = typed_in_field(TEXTEDIT);
+        click(&mut rig);
+        rig.shows("gh ", false);
+        focus(&rig, 2);
+        assert_eq!(run_selection(&mut rig), ["release"], "another field");
+        *rig.worker.screen.field.lock().unwrap() = None;
+        assert_eq!(run_selection(&mut rig), ["release"], "not identified");
+        focus(&rig, 1);
+        rig.shows("laugh ", false);
+        assert_eq!(run_selection(&mut rig), ["release"], "another word");
+        *rig.worker.screen.at.lock().unwrap() = AtCursor::default();
+        assert_eq!(run_selection(&mut rig), ["release"], "not read");
+        rig.shows("gh ", true);
+        assert_eq!(run_selection(&mut rig), ["release"], "selected");
+    }
+
+    #[test]
+    fn a_selection_comes_before_the_remembered_word() {
+        let mut rig = typed_in_field(TEXTEDIT);
+        click(&mut rig);
+        rig.shows("gh ", false);
+        selected(&rig, "hg");
+        assert_eq!(
+            run_selection(&mut rig),
+            ["type 0 рп", "select 2", "release"]
+        );
+    }
+
+    #[test]
+    fn edits_interruptions_and_unidentified_fields_lose_the_memory() {
+        for class in [KeyClass::Unseen, KeyClass::Reset, KeyClass::Backspace] {
+            let mut rig = typed_in_field(TEXTEDIT);
+            click(&mut rig);
+            key_of(&mut rig, class);
+            rig.shows("gh ", false);
+            // Backspace leaves the state "typed": a click makes the trigger ask again.
+            click(&mut rig);
+            assert_eq!(run_selection(&mut rig), ["release"], "{class:?}");
+        }
+        // Secure input and missed keys.
+        let mut rig = typed_in_field(TEXTEDIT);
+        click(&mut rig);
+        rig.shared().forget();
+        rig.shows("gh ", false);
+        assert_eq!(run_selection(&mut rig), ["release"]);
+        // The field could not be identified while typing.
+        let mut rig = Rig::new();
+        front(&rig, TEXTEDIT);
+        rig.typed(&[5, 4, SPACE]);
+        rig.work();
+        click(&mut rig);
+        focus(&rig, 1);
+        rig.shows("gh ", false);
+        assert_eq!(run_selection(&mut rig), ["release"]);
+        // Identified only after the click: it is not known where the word was typed.
+        let mut rig = Rig::new();
+        front(&rig, TEXTEDIT);
+        focus(&rig, 1);
+        rig.typed(&[5, 4, SPACE]);
+        click(&mut rig);
+        rig.shows("gh ", false);
+        rig.work();
+        assert_eq!(run_selection(&mut rig), ["release"]);
+    }
+
+    #[test]
+    fn terminals_and_code_editors_keep_the_reset_on_a_click() {
+        for id in [VSCODE, "com.apple.dt.Xcode", "com.apple.Terminal", GHOSTTY] {
+            let mut rig = typed_in_field(id);
+            click(&mut rig);
+            assert!(rig.shared().line().memory.is_empty(), "{id}");
+        }
+    }
+
+    #[test]
+    fn a_replaced_selection_is_turned_back_after_a_click_in_the_same_field() {
+        let mut rig = Rig::new();
+        front(&rig, TEXTEDIT);
+        focus(&rig, 1);
+        click(&mut rig);
+        selected(&rig, "gh hg");
+        run_selection(&mut rig);
+        click(&mut rig);
+        accessibility(&rig, Probe::Empty);
+        rig.shows("x пр", false);
+        assert_eq!(run_selection(&mut rig), ["release"], "other text");
+        focus(&rig, 2);
+        rig.shows("x пр рп", false);
+        assert_eq!(run_selection(&mut rig), ["release"], "another field");
+        focus(&rig, 1);
+        assert_eq!(
+            run_selection(&mut rig),
+            ["type 5 gh hg", "select 1", "release"]
+        );
     }
 }

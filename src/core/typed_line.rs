@@ -47,7 +47,7 @@ impl TypedLine {
                     self.trim();
                 }
                 KeyClass::Backspace => self.backspace(),
-                KeyClass::Reset => self.restart(),
+                KeyClass::Reset | KeyClass::Switch => self.restart(),
                 KeyClass::Unseen => self.lose(),
             },
             // A terminal click usually leaves the cursor in place: the keys are kept to
@@ -74,6 +74,25 @@ impl TypedLine {
             boundary: self.boundary,
             cursor_unsure: self.cursor_unsure,
         }
+    }
+
+    /// Whether the last key is the first of a word.
+    pub fn starts_word(&self) -> bool {
+        match self.keys.as_slice() {
+            [only] => only.code != SPACE_CODE,
+            [.., before, last] => before.code == SPACE_CODE && last.code != SPACE_CODE,
+            [] => false,
+        }
+    }
+
+    /// Takes up a line again after its text was found at the cursor.
+    pub fn restore(&mut self, keys: &[KeyStroke]) {
+        self.restart();
+        self.replace_tail(0, keys);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
     }
 
     /// Forgets the line after text was replaced as a whole: the next keys may continue the

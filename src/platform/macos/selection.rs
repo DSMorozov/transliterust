@@ -8,9 +8,9 @@ use std::ptr::NonNull;
 use std::time::{Duration, Instant};
 
 use objc2_application_services::{AXError, AXUIElement, AXValue, AXValueType};
-use objc2_core_foundation::{CFRange, CFRetained, CFString, CFType};
+use objc2_core_foundation::{CFHash, CFRange, CFRetained, CFString, CFType};
 
-use crate::core::types::{AtCursor, Probe};
+use crate::core::types::{AtCursor, FieldId, Probe};
 use crate::platform::{ScreenReader, SelectionReader};
 
 /// Longest selection, in UTF-16 units, that is worth converting. A select-all in a terminal
@@ -46,6 +46,23 @@ impl ScreenReader for AxSelection {
         let mut at = read_at_cursor(units, limit);
         at.unsure = at.before.is_none() && timed_out(started.elapsed(), limit);
         at
+    }
+
+    fn field(&self, limit: Duration) -> Option<FieldId> {
+        let focused = focused_element(limit)?;
+        let mut pid = 0;
+        // SAFETY: `pid` is a valid place for the result.
+        let error = unsafe { focused.pid(NonNull::from(&mut pid)) };
+        if error != AXError::Success {
+            return None;
+        }
+        let window =
+            attribute(&focused, "AXWindow").map_or(0, |window| CFHash(Some(&window)) as u64);
+        Some(FieldId {
+            pid,
+            window,
+            element: CFHash(Some(&focused)) as u64,
+        })
     }
 }
 

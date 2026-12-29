@@ -63,6 +63,23 @@ pub fn classify(bundle_id: &str) -> AppKind {
     }
 }
 
+/// Code editors that are otherwise like any native application.
+const OTHER_CODE_EDITORS: &[&str] = &[
+    "com.apple.dt.Xcode",
+    "com.barebones.bbedit",
+    "com.panic.Nova",
+    "com.macromates.TextMate",
+];
+
+/// Whether the typed word is kept for a field that is left: only where the text before the
+/// cursor can be read and is the text of the field, which excludes terminals and code editors.
+pub fn keeps_memory(bundle_id: &str) -> bool {
+    matches!(
+        classify(bundle_id),
+        AppKind::Ordinary | AppKind::Browser | AppKind::WebBased
+    ) && !OTHER_CODE_EDITORS.contains(&bundle_id)
+}
+
 /// Browsers that correct and expand typed text by themselves: a word that may have been
 /// changed is not erased without seeing it.
 pub fn corrects_text(bundle_id: &str) -> bool {
@@ -105,6 +122,26 @@ mod tests {
         assert_eq!(classify("com.apple.TextEdit"), AppKind::Ordinary);
         assert_eq!(classify("com.microsoft.teams2"), AppKind::WebBased);
         assert_eq!(classify(""), AppKind::Ordinary);
+    }
+
+    #[test]
+    fn memory_is_kept_outside_terminals_and_code_editors() {
+        for id in [
+            "com.apple.TextEdit",
+            "com.apple.Safari",
+            "com.microsoft.teams2",
+        ] {
+            assert!(keeps_memory(id), "{id}");
+        }
+        for id in [
+            "com.apple.Terminal",
+            "com.mitchellh.ghostty",
+            "com.microsoft.VSCode",
+            "com.jetbrains.intellij",
+            "com.apple.dt.Xcode",
+        ] {
+            assert!(!keeps_memory(id), "{id}");
+        }
     }
 
     #[test]

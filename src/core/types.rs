@@ -24,6 +24,15 @@ pub struct KeyStroke {
     pub layout: LayoutId,
 }
 
+/// Identity of an input field as far as Accessibility gives it. Web pages may recreate their
+/// elements; the field then counts as another one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FieldId {
+    pub pid: i32,
+    pub window: u64,
+    pub element: u64,
+}
+
 /// Effect of a key press on the remembered line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyClass {
@@ -38,6 +47,9 @@ pub enum KeyClass {
     /// key repeat, Fn combinations, text that is not what the key gives in the layout.
     /// Nothing is remembered again until a Space, a click or another reset.
     Unseen,
+    /// A shortcut that switches to another window or application: the line is over here, and
+    /// may be taken up again in its field.
+    Switch,
 }
 
 /// Input seen by the event tap. Times are in nanoseconds.

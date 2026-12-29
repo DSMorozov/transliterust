@@ -5,7 +5,7 @@ use std::time::Duration;
 use crate::core::layout_map::LayoutPair;
 use crate::core::settings::Settings;
 use crate::core::types::{
-    AtCursor, Chord, Copied, KeyStroke, LayoutId, OutChar, Pasted, Probe, Status,
+    AtCursor, Chord, Copied, FieldId, KeyStroke, LayoutId, OutChar, Pasted, Probe, Status,
 };
 
 #[cfg(target_os = "macos")]
@@ -52,6 +52,11 @@ pub trait SelectionReader {
 pub trait ScreenReader {
     /// Reads at most `units` UTF-16 units before the cursor.
     fn at_cursor(&self, units: usize, limit: Duration) -> AtCursor;
+
+    /// The focused input field; `None` if it cannot be identified in time.
+    fn field(&self, _limit: Duration) -> Option<FieldId> {
+        None
+    }
 }
 
 pub trait Clipboard {

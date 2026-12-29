@@ -171,6 +171,7 @@ impl App {
         if ffi::secure_input_enabled() {
             self.shared.forget();
         }
+        self.shared.expire();
         if self.sync_tap() {
             self.refresh_menu();
         }
