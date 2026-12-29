@@ -14,3 +14,4 @@ pub mod selection;
 pub mod settings_panel;
 pub mod settings_store;
 pub mod status_item;
+pub mod system_shortcuts;

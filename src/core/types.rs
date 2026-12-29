@@ -16,6 +16,13 @@ pub struct Mods {
     pub option: bool,
 }
 
+/// Which of Control+Space and Control+Option+Space the system takes to change the input source.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SourceKeys {
+    pub control_space: bool,
+    pub control_option_space: bool,
+}
+
 /// One physical key press as typed by the user.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KeyStroke {
