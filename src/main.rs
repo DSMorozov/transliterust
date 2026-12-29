@@ -1,3 +1,350 @@
+//! Start-up and wiring of the menu bar application (slice S9), with its `AppControl`.
+//!
+//! Threads: the main thread runs AppKit, the layouts, the icon and the panel; the event taps
+//! have their own thread; one worker thread carries out the operations.
+
+use std::cell::{OnceCell, RefCell};
+use std::ptr::NonNull;
+use std::rc::Rc;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
+
+use block2::RcBlock;
+use objc2::rc::Retained;
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2_app_kit::{
+    NSApplication, NSApplicationActivationPolicy, NSPopoverDidCloseNotification,
+    NSPopoverWillShowNotification,
+};
+use objc2_core_foundation::CFString;
+use objc2_foundation::{
+    NSDistributedNotificationCenter, NSNotification, NSNotificationCenter,
+    NSNotificationSuspensionBehavior, NSObject, NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer,
+};
+use transliterust::core::settings::Settings;
+use transliterust::core::types::{InputEvent, Status};
+use transliterust::platform::macos::event_tap::{EventTap, TapHandle};
+use transliterust::platform::macos::focus::{FocusWatcher, frontmost_bundle_id};
+use transliterust::platform::macos::inject::MacInjector;
+use transliterust::platform::macos::layouts::MacLayouts;
+use transliterust::platform::macos::permissions::{self, PermissionWatcher};
+use transliterust::platform::macos::settings_store::DefaultsStore;
+use transliterust::platform::macos::status_item::MenuBar;
+use transliterust::platform::macos::{app_kind, autostart, ffi};
+use transliterust::platform::{AppControl, LayoutProvider, SettingsStore};
+use transliterust::worker::{Engine, Front, Job, ReleaseKeys, Shared, Worker};
+
+/// How often the taps and the current layout are checked, in case a notification was lost.
+const CHECK_SECONDS: f64 = 1.0;
+
+/// The running tap, as the worker sees it.
+#[derive(Clone, Default)]
+struct CurrentTap(Arc<Mutex<Option<TapHandle>>>);
+
+impl CurrentTap {
+    fn get(&self) -> Option<TapHandle> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set(&self, handle: Option<TapHandle>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = handle;
+    }
+}
+
+impl ReleaseKeys for CurrentTap {
+    fn release(&self) {
+        if let Some(handle) = self.get() {
+            handle.release();
+        }
+    }
+}
+
+struct App {
+    mtm: MainThreadMarker,
+    shared: Arc<Shared>,
+    layouts: MacLayouts,
+    jobs: Sender<Job>,
+    current_tap: CurrentTap,
+    tap: RefCell<Option<EventTap>>,
+    menu: OnceCell<MenuBar>,
+}
+
+impl App {
+    /// Starts or removes the taps to match the setting and the permission.
+    /// Returns `true` if something changed.
+    fn sync_tap(&self) -> bool {
+        let wanted = self.shared.settings.load().enabled && permissions::trusted();
+        let mut tap = self.tap.borrow_mut();
+        let mut changed = false;
+        if tap.as_ref().is_some_and(|t| !wanted || !t.is_running()) {
+            self.current_tap.set(None);
+            *tap = None;
+            self.shared.forget();
+            changed = true;
+        }
+        if wanted && tap.is_none() {
+            self.shared.forget();
+            let engine = Engine::new(
+                self.layouts.clone(),
+                ffi::secure_input_enabled,
+                self.shared.clone(),
+                self.jobs.clone(),
+            );
+            match EventTap::start(engine) {
+                Ok(started) => {
+                    self.current_tap.set(Some(started.handle()));
+                    *tap = Some(started);
+                    changed = true;
+                    log::info!("event taps started");
+                }
+                Err(error) => log::warn!("cannot start the event taps: {error}"),
+            }
+        }
+        changed
+    }
+
+    fn refresh_menu(&self) {
+        if let Some(menu) = self.menu.get() {
+            menu.refresh();
+        }
+    }
+
+    fn reload_layouts(&self) {
+        let settings = self.shared.settings.load();
+        self.layouts.reload(self.mtm, settings.layout_pair.as_ref());
+        self.shared.forget();
+        self.refresh_menu();
+    }
+
+    fn front_changed(&self, bundle_id: Option<String>) {
+        let id = bundle_id.unwrap_or_default();
+        let kind = app_kind::classify(&id);
+        self.shared.front.store(Arc::new(Front { id, kind }));
+        self.layouts.refresh_current(self.mtm);
+        match self.current_tap.get() {
+            Some(tap) => tap.notify(InputEvent::FocusChanged),
+            None => self.shared.forget(),
+        }
+    }
+
+    fn check(&self) {
+        self.layouts.refresh_current(self.mtm);
+        if self.sync_tap() {
+            self.refresh_menu();
+        }
+    }
+}
+
+impl AppControl for App {
+    fn status(&self) -> Status {
+        Status {
+            accessibility: permissions::trusted(),
+            secure_input: ffi::secure_input_enabled(),
+            pair: self
+                .layouts
+                .pair()
+                .map(|pair| (pair.first.name, pair.second.name)),
+            login_item: autostart::is_login_item(),
+        }
+    }
+
+    fn apply(&self, settings: Settings) {
+        self.shared.settings.store(Arc::new(settings));
+        self.sync_tap();
+    }
+
+    fn set_login_item(&self, on: bool) -> Result<(), String> {
+        autostart::set_login_item(on)
+    }
+
+    fn open_accessibility_settings(&self) {
+        if !permissions::open_accessibility_settings() {
+            log::warn!("could not open System Settings");
+        }
+    }
+
+    fn quit(&self) {
+        // Termination does not run destructors: remove the taps and release keys first.
+        self.current_tap.set(None);
+        *self.tap.borrow_mut() = None;
+        NSApplication::sharedApplication(self.mtm).terminate(None);
+    }
+}
+
+define_class!(
+    // SAFETY: NSObject has no subclassing requirements and Drop is not implemented.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = Rc<App>]
+    struct LayoutObserver;
+
+    impl LayoutObserver {
+        #[unsafe(method(layoutsChanged:))]
+        fn layouts_changed(&self, _notification: &NSNotification) {
+            self.ivars().reload_layouts();
+        }
+
+        #[unsafe(method(selectionChanged:))]
+        fn selection_changed(&self, _notification: &NSNotification) {
+            self.ivars().layouts.refresh_current(self.mtm());
+        }
+    }
+);
+
+/// Subscribes to the two layout notifications. The observer must be kept alive.
+fn watch_layouts(app: &Rc<App>) -> Retained<LayoutObserver> {
+    let this = LayoutObserver::alloc(app.mtm).set_ivars(app.clone());
+    // SAFETY: plain NSObject initialiser.
+    let observer: Retained<LayoutObserver> = unsafe { msg_send![super(this), init] };
+    // SAFETY: the constants are valid for the life of the process.
+    let names: [(&CFString, objc2::runtime::Sel); 2] = unsafe {
+        [
+            (
+                ffi::kTISNotifyEnabledKeyboardInputSourcesChanged,
+                sel!(layoutsChanged:),
+            ),
+            (
+                ffi::kTISNotifySelectedKeyboardInputSourceChanged,
+                sel!(selectionChanged:),
+            ),
+        ]
+    };
+    for (name, selector) in names {
+        // SAFETY: CFString and NSString are toll-free bridged.
+        let name = unsafe { &*std::ptr::from_ref(name).cast::<NSString>() };
+        // An application that is not in front gets distributed notifications late unless
+        // immediate delivery is requested.
+        // SAFETY: the selectors take one NSNotification; the observer lives as long as
+        // the application.
+        unsafe {
+            NSDistributedNotificationCenter::defaultCenter()
+                .addObserver_selector_name_object_suspensionBehavior(
+                    &observer,
+                    selector,
+                    Some(name),
+                    None,
+                    NSNotificationSuspensionBehavior::DeliverImmediately,
+                );
+        }
+    }
+    observer
+}
+
+/// Keeps `panel_shown` equal to the state of the popover, the only one of the application.
+fn watch_panel(app: &Rc<App>) {
+    // SAFETY: the constants are valid for the life of the process.
+    let names = unsafe {
+        [
+            (NSPopoverWillShowNotification, true),
+            (NSPopoverDidCloseNotification, false),
+        ]
+    };
+    for (name, shown) in names {
+        let app = app.clone();
+        let block = RcBlock::new(move |_: NonNull<NSNotification>| {
+            app.shared.panel_shown.store(shown, Ordering::Release);
+            if shown {
+                app.shared.forget();
+            }
+        });
+        // SAFETY: popover notifications are posted on the main thread and no queue is
+        // given, so the block and its non-Send state stay there. Never removed.
+        let token = unsafe {
+            NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+                Some(name),
+                None,
+                None,
+                &block,
+            )
+        };
+        std::mem::forget(token);
+    }
+}
+
+fn check_periodically(app: &Rc<App>) {
+    let app = app.clone();
+    let block = RcBlock::new(move |_: NonNull<NSTimer>| app.check());
+    // SAFETY: the timer is added to the main run loop from the main thread only, so the
+    // block and the non-Send state it holds never leave that thread.
+    unsafe {
+        let timer = NSTimer::timerWithTimeInterval_repeats_block(CHECK_SECONDS, true, &block);
+        timer.setTolerance(CHECK_SECONDS / 5.0);
+        NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
+    }
+}
+
+fn init_log() {
+    let logger = oslog::OsLogger::new("local.transliterust").level_filter(log::LevelFilter::Info);
+    if logger.init().is_err() {
+        eprintln!("transliterust: the system log is not available");
+    }
+}
+
 fn main() {
-    // Start-up and threads are wired in slice S9.
+    init_log();
+    let Some(mtm) = MainThreadMarker::new() else {
+        log::error!("not started on the main thread");
+        return;
+    };
+    let application = NSApplication::sharedApplication(mtm);
+    application.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+
+    let shared = Arc::new(Shared::default());
+    shared
+        .settings
+        .store(Arc::new(DefaultsStore::default().load()));
+    let layouts = MacLayouts::default();
+    let current_tap = CurrentTap::default();
+    let (jobs, queue) = mpsc::channel();
+    let worker = Worker {
+        layouts: layouts.clone(),
+        injector: MacInjector::default(),
+        keys: current_tap.clone(),
+        shared: shared.clone(),
+    };
+    if let Err(error) = thread::Builder::new()
+        .name("worker".into())
+        .spawn(move || worker.run(&queue))
+    {
+        log::error!("cannot start the worker thread: {error}");
+        return;
+    }
+    let app = Rc::new(App {
+        mtm,
+        shared,
+        layouts,
+        jobs,
+        current_tap,
+        tap: RefCell::new(None),
+        menu: OnceCell::new(),
+    });
+
+    app.reload_layouts();
+    app.front_changed(frontmost_bundle_id());
+    let _layout_observer = watch_layouts(&app);
+    watch_panel(&app);
+    let for_focus = app.clone();
+    let _focus = FocusWatcher::new(mtm, move |id| for_focus.front_changed(id));
+    let for_permission = app.clone();
+    let _permission = PermissionWatcher::new(mtm, move |_| {
+        for_permission.sync_tap();
+        for_permission.refresh_menu();
+    });
+    if !permissions::trusted() {
+        permissions::request_once();
+    }
+    app.sync_tap();
+    let _ = app.menu.set(MenuBar::new(
+        mtm,
+        app.clone(),
+        Box::new(DefaultsStore::default()),
+    ));
+    app.refresh_menu();
+    check_periodically(&app);
+    application.run();
 }

@@ -13,6 +13,11 @@ pub trait LayoutProvider {
     fn pair(&self) -> Option<LayoutPair>;
     fn current(&self) -> LayoutId;
     fn select(&self, id: LayoutId);
+
+    /// Asked for every key: implementations should answer without copying the tables.
+    fn in_pair(&self, id: LayoutId) -> bool {
+        self.pair().is_some_and(|pair| pair.get(id).is_some())
+    }
 }
 
 pub trait Injector {

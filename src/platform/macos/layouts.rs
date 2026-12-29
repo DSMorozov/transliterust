@@ -76,8 +76,8 @@ impl Shared {
     }
 }
 
-/// Layouts enabled in the system. Empty until `reload` is called.
-#[derive(Debug, Default)]
+/// Layouts enabled in the system. Empty until `reload` is called. Clones share the cache.
+#[derive(Clone, Debug, Default)]
 pub struct MacLayouts {
     shared: Arc<Shared>,
 }
@@ -117,6 +117,14 @@ impl LayoutProvider for MacLayouts {
             self.shared.refresh_current(mtm);
         }
         LayoutId(self.shared.current.load(Ordering::Acquire))
+    }
+
+    fn in_pair(&self, id: LayoutId) -> bool {
+        let cache = self.shared.cache.load();
+        cache
+            .pair
+            .as_ref()
+            .is_some_and(|pair| pair.get(id).is_some())
     }
 
     /// Immediate on the main thread, otherwise queued to it.
