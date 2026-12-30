@@ -54,6 +54,9 @@ cp packaging/Info.plist "$new/Contents/Info.plist"
 plutil -replace CFBundleShortVersionString -string "$version" "$new/Contents/Info.plist"
 plutil -replace CFBundleVersion -string "$version" "$new/Contents/Info.plist"
 plutil -lint -s "$new/Contents/Info.plist"
+# Every copy of the binary carries its licences and those of the crates built into it.
+mkdir -p "$new/Contents/Resources"
+cp LICENSE-MIT LICENSE-APACHE THIRD-PARTY-NOTICES.md "$new/Contents/Resources/"
 
 codesign --force --timestamp=none --sign "$identity" "$new"
 codesign --verify --strict "$new"
