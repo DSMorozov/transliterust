@@ -201,7 +201,7 @@ impl App {
             self.shared.forget();
         }
         // The focus may have moved to a password field without a key or a click.
-        if self.shared.holds_keys() && self.jobs.send(Job::Guard).is_err() {
+        if !self.shared.guard_periodically(&self.jobs) {
             log::warn!("the worker is not running");
         }
         self.shared.expire();
@@ -362,13 +362,22 @@ fn check_periodically(app: &Rc<App>) {
     }
 }
 
+/// The system log, with the filter that lets the line about a double tap through.
+fn system_logger() -> oslog::OsLogger {
+    oslog::OsLogger::new("local.transliterust").level_filter(log::LevelFilter::Debug)
+}
+
+/// Where that line goes, as the hidden setting asks.
+fn journal(settings: &Settings) -> Journal {
+    Journal::system_log(log_level(settings.persist_outcome_log))
+}
+
 #[expect(
     clippy::print_stderr,
     reason = "the log did not start, so stderr is the only place left"
 )]
 fn init_log() {
-    let logger = oslog::OsLogger::new("local.transliterust").level_filter(log::LevelFilter::Debug);
-    if logger.init().is_err() {
+    if system_logger().init().is_err() {
         eprintln!("transliterust: the system log is not available");
     }
 }
@@ -383,8 +392,7 @@ fn main() {
     application.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
 
     let settings = DefaultsStore::default().load();
-    let journal = Journal::system_log(log_level(settings.persist_outcome_log));
-    let shared = Arc::new(Shared::with_journal(journal));
+    let shared = Arc::new(Shared::with_journal(journal(&settings)));
     shared.settings.store(Arc::new(settings));
     let layouts = MacLayouts::default();
     let current_tap = CurrentTap::default();
@@ -446,7 +454,50 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    use transliterust::core::outcome::{Details, Record};
+
     use super::*;
+
+    /// The levels of the lines about a double tap that pass the global filter.
+    struct Levels(Mutex<Vec<log::Level>>);
+
+    impl log::Log for Levels {
+        fn enabled(&self, _metadata: &log::Metadata) -> bool {
+            true
+        }
+
+        fn log(&self, record: &log::Record) {
+            if record.args().to_string().starts_with("hotkey ") {
+                self.0.lock().unwrap().push(record.level());
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    #[test]
+    fn the_line_about_a_double_tap_is_written_at_the_level_of_the_setting() {
+        static SEEN: Levels = Levels(Mutex::new(Vec::new()));
+        log::set_logger(&SEEN).unwrap();
+        // Sets the global filter the application runs with.
+        drop(system_logger());
+        for persist_outcome_log in [false, true] {
+            let settings = Settings {
+                persist_outcome_log,
+                ..Settings::default()
+            };
+            (journal(&settings).0)(&Record {
+                app: String::new(),
+                details: Details::default(),
+            });
+        }
+        // `oslog` writes `Debug` as "info", kept in memory, and `Info` as "default", kept
+        // on disk.
+        assert_eq!(
+            *SEEN.0.lock().unwrap(),
+            [log::Level::Debug, log::Level::Info]
+        );
+    }
 
     #[test]
     fn taps_follow_the_setting_the_permission_and_their_own_end() {

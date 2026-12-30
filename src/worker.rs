@@ -292,13 +292,10 @@ impl Line {
         self.typed.on_event(event, app);
     }
 
-    /// The focus is in a password field: nothing typed there may stay. `field` is that one.
-    fn hide_secret(&mut self, field: Option<FieldId>) {
+    /// The focus is in a password field: nothing typed there may stay.
+    fn hide_secret(&mut self) {
         self.typed
             .on_event(&InputEvent::Interrupted, AppKind::Ordinary);
-        if let Some(field) = field {
-            self.memory.remove(field);
-        }
         self.field = None;
         self.home = None;
         self.replaced = None;
@@ -460,6 +457,12 @@ impl Shared {
     pub fn holds_keys(&self) -> bool {
         let line = self.line();
         line.secret || !line.typed.is_empty()
+    }
+
+    /// The periodic look for a focus that has moved without a key or a click; nothing is
+    /// asked while the application is switched off. False if the worker is gone.
+    pub fn guard_periodically(&self, jobs: &Sender<Job>) -> bool {
+        !(self.settings.load().enabled && self.holds_keys()) || jobs.send(Job::Guard).is_ok()
     }
 
     fn screen_read(&self) -> MutexGuard<'_, Option<Instant>> {
@@ -1258,8 +1261,11 @@ where
     fn in_password_field(&self) -> bool {
         match self.screen.password_field(SCREEN_LIMIT) {
             Some(true) => {
-                let field = self.screen.field(SCREEN_LIMIT);
-                self.shared.line().hide_secret(field);
+                // Dropped before the field is asked for: that can take long.
+                self.shared.line().hide_secret();
+                if let Some(field) = self.screen.field(SCREEN_LIMIT) {
+                    self.shared.line().memory.remove(field);
+                }
                 true
             }
             Some(false) => {
@@ -2434,6 +2440,8 @@ mod tests {
         area: Mutex<Option<FieldId>>,
         /// What the focused element is said to be.
         password: Arc<Mutex<Option<bool>>>,
+        /// Happens during the next question which field has the focus.
+        at_field: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl ScreenReader for Screen {
@@ -2455,6 +2463,9 @@ mod tests {
         }
 
         fn field(&self, _limit: Duration) -> Option<FieldId> {
+            if let Some(happens) = self.at_field.lock().unwrap().take() {
+                happens();
+            }
             *self.field.lock().unwrap()
         }
 
@@ -2603,6 +2614,7 @@ mod tests {
                         at_read: Mutex::default(),
                         area: Mutex::default(),
                         password: Arc::default(),
+                        at_field: Mutex::default(),
                     },
                     clipboard: Board {
                         log: log.clone(),
@@ -5264,7 +5276,7 @@ mod tests {
         assert!(erasing >= 6, "{erasing}");
     }
 
-    /// Artifacts/71: the name of the session stands in the line above the field.
+    /// The name of the session stands in the line above the field.
     #[test]
     fn a_session_with_a_name_is_replaced_and_turned_back_like_any_other() {
         let screen = |field: &str| {
@@ -5454,7 +5466,10 @@ mod tests {
         assert_eq!(rig.shared().line().typed.snapshot().keys.len(), 1);
         serve(&mut rig);
         for code in [5, 4, SPACE, 5] {
-            typed_and_served(&mut rig, &[code]);
+            // Not recorded at all: looked at before the worker could drop it.
+            rig.typed(&[code]);
+            assert!(rig.shared().line().typed.is_empty());
+            serve(&mut rig);
             let line = rig.shared().line();
             assert!(line.typed.is_empty() && line.memory.is_empty() && line.secret);
         }
@@ -5475,6 +5490,64 @@ mod tests {
         rig.typed(&[5, 4, 5]);
         assert_eq!(run_selection(&mut rig), ["beep", "release"]);
         assert!(rig.shared().line().typed.is_empty());
+    }
+
+    #[test]
+    fn the_line_is_dropped_before_the_password_field_is_identified() {
+        let mut rig = Rig::new();
+        password(&rig, Some(true));
+        rig.typed(&[5]);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let (seen, shared) = (dropped.clone(), rig.worker.shared.clone());
+        *rig.worker.screen.at_field.lock().unwrap() = Some(Box::new(move || {
+            let line = shared.line();
+            seen.store(line.typed.is_empty() && line.secret, Ordering::Release);
+        }));
+        serve(&mut rig);
+        assert!(dropped.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_password_field_is_not_identified_for_the_field_memory() {
+        let mut rig = Rig::new();
+        focus(&rig, 1);
+        rig.typed(&[5]);
+        password(&rig, Some(true));
+        let serial = rig.shared().line().serial;
+        // Without a `Guard` before it.
+        rig.worker.perform(Job::Identify(serial));
+        let line = rig.shared().line();
+        assert!(line.secret && line.field.is_none() && line.typed.is_empty());
+    }
+
+    #[test]
+    fn a_password_field_leaves_nothing_to_turn_back() {
+        let mut rig = Rig::new();
+        accessibility(&rig, Probe::Text("gh".into()));
+        run_selection(&mut rig);
+        assert!(rig.shared().line().replaced.is_some());
+        // The focus moved without a key or a click.
+        password(&rig, Some(true));
+        rig.worker.perform(Job::Guard);
+        assert!(rig.shared().line().replaced.is_none());
+    }
+
+    #[test]
+    fn the_periodic_look_is_made_only_while_enabled_and_keys_are_held() {
+        let rig = Rig::new();
+        let (sender, jobs) = mpsc::channel();
+        let asked = || matches!(jobs.try_recv(), Ok(Job::Guard));
+        assert!(rig.shared().guard_periodically(&sender));
+        assert!(!asked());
+        rig.shared().line().secret = true;
+        assert!(rig.shared().guard_periodically(&sender));
+        assert!(asked());
+        rig.shared().settings.store(Arc::new(Settings {
+            enabled: false,
+            ..Settings::default()
+        }));
+        assert!(rig.shared().guard_periodically(&sender));
+        assert!(!asked());
     }
 
     #[test]
