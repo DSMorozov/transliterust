@@ -14,13 +14,17 @@ after double left Shift:    ghbdtn        (turned back)
 - **Trigger:** two quick taps of the left Shift key.
 - **What is converted:** the selected text. If nothing is selected, the last word you typed.
 - **Turn back:** a second double tap, with nothing typed or clicked in between, restores the
-  previous text.
+  previous text. Text longer than 2000 characters cannot be turned back.
+- **Size limit:** a selection longer than 100,000 characters (counted as UTF-16 units) is not
+  converted.
 - **Which two layouts:** the first Latin layout and the first Cyrillic layout in the order of the
   system list. If there is no such pair and exactly two layouts are enabled, those two. You can
   also [name the pair yourself](#hidden-settings). With three or more layouts and no such pair,
   nothing is converted and the settings panel says `Layouts: no suitable pair`.
 
-When the application cannot be sure what it would change, it changes nothing.
+When the application cannot be sure what it would change, it changes nothing. In a few cases it
+finds this out only after it has started; they are listed under
+[Known limits](#where-it-works-and-known-limits).
 
 ## Requirements
 
@@ -42,7 +46,7 @@ The application is downloaded from the
 2. Double-click the zip to unpack it. (Some browsers unpack it on their own.)
 3. Drag `Transliterust.app` to the **Applications** folder.
 4. Open `Transliterust.app` from Applications. macOS refuses to open it, because the build is not
-   notarized by Apple. Close the message with **Done** (not **Move to Trash**).
+   notarized by Apple. Close the message; do not choose **Move to Trash**.
 5. Open **System Settings > Privacy & Security**, scroll down to the message about Transliterust
    and click **Open Anyway**. Confirm with your password or Touch ID.
 6. The icon appears in the menu bar. The application has no Dock icon and no window of its own.
@@ -97,6 +101,9 @@ One line: download, check, quit the running application, replace it, start it.
 d=$(mktemp -d) && gh release download --repo DSMorozov/transliterust --pattern 'Transliterust-*' --dir "$d" && (cd "$d" && shasum -a 256 -c Transliterust-*.zip.sha256) && osascript -e 'quit app id "local.transliterust"' && rm -rf /Applications/Transliterust.app && ditto -x -k "$d"/Transliterust-*.zip /Applications && open /Applications/Transliterust.app
 ```
 
+The `quit app` step ends the application without its own **Quit**. If it was still waiting to put
+your clipboard back (a few seconds, after a copy or paste that was late), that is not done.
+
 The permission is tied to the application's identifier and signature. If a release is signed with
 a different certificate, macOS asks for the permission again.
 
@@ -110,6 +117,8 @@ a different certificate, macOS asks for the permission again.
    rm -rf /Applications/Transliterust.app
    defaults delete local.transliterust
    ```
+
+   If no setting was ever stored, the last command only prints an error; that is harmless.
 
 4. In **System Settings > Privacy & Security**, open the section named in the table below, select
    Transliterust and remove it with the **-** button.
@@ -197,8 +206,9 @@ Undo with `defaults delete local.transliterust excludedApps` (or `layoutPair`, o
 
 ### The alert sound
 
-The system alert sound means that the application looked at what you asked for and changed
-nothing, because it could not do it safely. Some requests are ignored without a sound (for
+The system alert sound means that the application looked at what you asked for and did not do
+it, because it could not do it safely. Usually nothing has been changed; the exceptions are under
+[Known limits](#where-it-works-and-known-limits). Some requests are ignored without a sound (for
 example while secure input is on, or when nothing was typed). The [log](#troubleshooting) names
 the reason.
 
@@ -208,7 +218,8 @@ the reason.
   also remembered for a text field you leave and return to (up to 8 fields, 10 minutes).
 - **Selected text** is taken from macOS Accessibility. Where that reports nothing, the application
   copies with Command+C, and uses the copy only when something proves it is a selection. In some
-  applications this gives only the sound.
+  applications this gives only the sound. In VS Code, VS Code Insiders, VSCodium and Cursor it
+  always copies with Command+C (see [The clipboard](#the-clipboard)).
 - **Terminals** (Terminal, Ghostty, iTerm2, WezTerm, kitty, Alacritty, Warp, Hyper): the last typed
   word. A selection is converted only in Terminal and Ghostty, and only if it is part of the
   command you are typing and occurs there once.
@@ -233,6 +244,26 @@ Known limits:
   has not been tested.
 - Behaviour in an application not named here has not been verified.
 
+Cases in which you hear the alert sound although something has already been changed:
+
+- **Claude Code's prompt, converting a selection.** One Backspace is sent first, to remove the
+  selection, and then the screen is checked.
+  - If by then another application, another field or the settings panel has the focus, nothing is
+    typed and the text stays erased.
+  - If the screen does not look as expected, the removed text is typed again only where the screen
+    shows it as gone or cannot be read. Otherwise something can stay erased. Where the screen could
+    not be read, the text can end up there twice.
+  - If the Backspace seems to have removed nothing, a space is typed, so one space can be added.
+
+  The program copied your selection when you made it, so Command+V puts it back, unless you have
+  copied something else since.
+- **Claude Code's prompt, turning back.** A `.` is typed first to see where the input ends. It can
+  stay there if the focus moves, if you click while the input takes more than one row, or if the
+  screen does not show it as expected. Delete it by hand.
+- **A paste that the application did not take in time** can still arrive: the converted text stays
+  on the clipboard for up to about 10 seconds. When this happens while turning back, the text that
+  was to be replaced has already been erased; the application's undo (Command+Z) brings it back.
+
 ## Privacy and data
 
 **Transliterust does not collect or send any data: it has no network code and writes no typed,
@@ -250,17 +281,20 @@ Universal Clipboard, system crash reports) or about other applications on your M
     Transliterust, and within about a second it drops the line it remembered.
   - Transliterust also asks Accessibility whether the focused element is a secure text field (a
     password field). While it is, what you type is not kept, nothing is remembered for that field,
-    and the double tap only gives the alert sound: nothing is copied, no text is read and nothing
-    is typed.
+    and the double tap converts nothing: nothing is copied, no text is read and nothing is typed
+    in its place. It gives the alert sound, except where the double tap is ignored anyway (secure
+    input on, an excluded application). Keys you press right after the double tap are held for a
+    moment and then sent to the field.
 
-  It asks after a click, a change of application or window and a key that is not ordinary typing
-  (such as Enter, Tab, an arrow or a shortcut), at the first key of a word, at the double tap, and
-  about once a second while it remembers keys. So some keys can be in memory for a moment before
-  they are dropped: normally for as long as one question to Accessibility takes (each is limited
-  to 0.1 s), and up to about a second if the focus moves to a password field by itself while you
-  are in the middle of a word. If you click elsewhere within that second, what was typed can stay
-  remembered with the field you were in before, for up to 10 minutes. Right after you leave a
-  password field, the first word may not be convertible.
+  It asks, also in excluded applications and password managers, after a click, a change of
+  application or window and a key that is not ordinary typing (such as Enter, Tab, an arrow or a
+  shortcut), at the first key of a word, at the double tap, and about once a second while it is
+  enabled and it remembers keys or has found a password field. So some keys can be in memory for a
+  moment before they are dropped: normally for as long as one question to Accessibility takes (each
+  is limited to 0.1 s), longer while a conversion is running, and up to about a second if the focus
+  moves to a password field by itself while you are in the middle of a word. If you click elsewhere
+  within that second, what was typed can stay remembered with the field you were in before, for up
+  to 10 minutes. Right after you leave a password field, the first word may not be convertible.
 
   **What is not covered:** a password field that neither switches secure input on nor reports
   itself as a secure text field, for example a password prompt in a terminal without secure input,
@@ -278,22 +312,36 @@ Universal Clipboard, system crash reports) or about other applications on your M
 
 All of this is held only in memory and is gone when the application quits:
 
-- the keys of the line you are typing, at most 256;
+- the keys of the line you are typing, at most 256. There is no time limit: they stay until
+  something ends the line, for example Enter, a change of application or window, an arrow or a
+  shortcut, or a click (in a terminal a click does not drop them);
+- the keys you press while a conversion is running, password keys included, until they are sent on:
+  at most 0.8 s, or 3 s for long operations;
 - the last replacement (the old and the new text), so that it can be turned back;
 - for up to 8 text fields, the last word or the last replacement, for 10 minutes after you leave
   the field;
 - during a conversion, the selected text, a copy of the whole clipboard and, in a terminal, the
   screen text it read (in Ghostty, the text of Claude Code's prompt can be held until the next
-  mouse selection).
+  mouse selection);
+- after a conversion, your saved clipboard can be kept a little longer: up to about 2 more seconds
+  while a late copy is awaited, and up to about 10 seconds, with the converted text, after a paste
+  that was not taken.
 
 Turning **Enabled** off stops the watching and drops the remembered keys.
 
 ### The clipboard
 
-- When Accessibility does not report the selection, the application presses Command+C, reads the
-  copy and puts your previous clipboard back. **For that moment the selected text is on the
-  clipboard, and a clipboard history tool or Universal Clipboard may record it.** The copy is made
-  by the other application, so Transliterust cannot mark it as private.
+- To convert a selection that Accessibility does not report (and it cannot show that there is none),
+  the application presses Command+C, reads the copy and puts your previous clipboard back. In VS
+  Code, VS Code Insiders, VSCodium and Cursor it presses Command+C for every selection conversion,
+  also when Accessibility reports the selection. With nothing selected, these and some other code
+  editors (such as Sublime Text, Zed, JetBrains editors and Android Studio) copy the whole current
+  line, so text you did not select is briefly on the clipboard. **For that moment the selected text
+  is on the clipboard, and a clipboard history tool or Universal Clipboard may record it.** The copy
+  is made by the other application, so Transliterust cannot mark it as private.
+- A copy that arrives late is not always taken back. If it arrives more than half a second after
+  Command+C and you have meanwhile pressed a key, clicked or switched application, or if it
+  arrives later than about 2.5 seconds, it stays on the clipboard.
 - Long or multi-line results are pasted. Transliterust marks its own text as transient and limits
   it to this Mac, but a tool that ignores the mark can still record it. If the target application
   does not take the paste, the converted text can stay on the clipboard for up to about 10 seconds
@@ -322,7 +370,9 @@ according to Apple's documentation is not saved to disk unless logging is config
 tools that collect logs (`log collect`, a system diagnosis) can still save the lines that are in
 memory at that moment. The application also logs its own start, permission changes, layout errors
 and failures, without your text and without the application in front; macOS saves those to disk
-for a limited time.
+for a limited time. Failures are logged at the error and fault levels. The documentation installed
+with macOS does not say whether recording one also saves the info lines that are in memory, so do
+not rely on those lines never reaching the disk.
 
 To watch the lines as they are written:
 
@@ -348,11 +398,15 @@ defaults write local.transliterust persistOutcomeLog -bool true
 - No network code, no update check, no analytics, no crash reporting.
 - Stored settings: whether it is enabled and the double-press pause, in the preferences domain
   `local.transliterust` (plus the three hidden settings, if you write them). It also reads macOS's
-  setting for the input source shortcuts. It writes no other files.
-- The only permission it asks for is the one [above](#grant-the-permission). A login item exists
-  only if you turn on **Launch at login**.
+  setting for the input source shortcuts. The application's code writes no other files; macOS may
+  store values of its own for it, such as the position of the menu bar icon.
+- The only permission it asks for is the one [above](#grant-the-permission). Newer versions of
+  macOS can also control the reading of the clipboard; if that is denied, the application does not
+  copy or paste through it. A login item exists only if you turn on **Launch at login**.
 - The application is not sandboxed and not notarized. It is signed with an Apple Development
-  certificate.
+  certificate. The signature of each build contains the name of that certificate, which for an
+  Apple Development certificate includes the developer's Apple ID e-mail address and team
+  identifier; anyone who has the application can read them.
 
 ## Build from source
 
@@ -371,6 +425,10 @@ scripts/bundle.sh   # builds and signs target/bundle/Transliterust.app
 otherwise macOS drops the permission. It installs and starts nothing; to install your build, copy
 it with `ditto target/bundle/Transliterust.app /Applications/Transliterust.app`.
 
+A locally built binary contains paths inside the home folder of the build machine (where the
+crates were downloaded), and so your account name. Keep that in mind before you give a build to
+someone else.
+
 To run the checks before every push, enable the hook once per clone:
 
 ```sh
@@ -385,6 +443,10 @@ git config core.hooksPath .githooks
   a tag that does not match the version in `Cargo.toml` or a commit that is not on `main`, runs the
   same build, and publishes a GitHub release with the zip and its checksum. It does not overwrite
   an existing release.
+
+Before adding collaborators: anyone with write access can push a tag on a commit with a changed
+workflow, which then receives the signing secrets. Put the secrets into a protected GitHub
+environment and restrict who may create `v*` tags.
 
 To release:
 
