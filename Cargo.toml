@@ -1,6 +1,6 @@
 [package]
 name = "transliterust"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Re-types the selected text or the last typed word in the other keyboard layout and switches to it"
 license = "MIT OR Apache-2.0"
