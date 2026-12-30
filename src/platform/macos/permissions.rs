@@ -1,4 +1,4 @@
-//! Accessibility permission (slice S7).
+//! Accessibility permission.
 //!
 //! Only access to all applications counts. Since macOS 27.3 `AXIsProcessTrusted` is also
 //! true when the user allowed some applications only, so the question is asked with the

@@ -1,4 +1,4 @@
-//! Start-up and wiring of the menu bar application (slice S9), with its `AppControl`.
+//! Start-up and wiring of the menu bar application, with its `AppControl`.
 //!
 //! Threads: the main thread runs AppKit, the layouts, the icon and the panel; the event taps
 //! have their own thread; one worker thread carries out the operations.

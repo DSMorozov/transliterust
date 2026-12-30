@@ -1,4 +1,4 @@
-//! Word and selection conversion (slice S3).
+//! Word and selection conversion.
 //!
 //! The conversion takes the source and the target layout as input and must not assume
 //! particular languages. Choosing the direction belongs to `LayoutPair::convert_text`.

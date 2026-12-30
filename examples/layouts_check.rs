@@ -1,4 +1,4 @@
-//! Manual check of the system layouts (slice S4): `cargo run --example layouts_check`.
+//! Manual check of the system layouts: `cargo run --example layouts_check`.
 //!
 //! Prints the current layout and the tables of the pair. With `--switch` it also selects
 //! the other layout of the pair and then restores the previous one.

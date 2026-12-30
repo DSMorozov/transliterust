@@ -1,4 +1,4 @@
-//! Hand-written declarations: TIS, UCKeyTranslate, LMGetKbdType, secure input (slice S4).
+//! Hand-written declarations: TIS, UCKeyTranslate, LMGetKbdType, secure input.
 //!
 //! The Text Input Source (TIS) functions must be called on the main thread.
 

@@ -1,4 +1,4 @@
-//! Posting key events (slice S5).
+//! Posting key events.
 //!
 //! Every posted event carries a marker in `kCGEventSourceUserData`, so that the event tap
 //! can tell our own keys from the user's. Events are posted at the HID tap with no delay

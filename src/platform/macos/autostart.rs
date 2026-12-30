@@ -1,4 +1,4 @@
-//! Login item (slice S7), through `SMAppService.mainApp`.
+//! Login item, through `SMAppService.mainApp`.
 //!
 //! Nothing is stored by the application: the state is read from the system each time.
 //! Registering works only when running from the application bundle.

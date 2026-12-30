@@ -1,4 +1,4 @@
-//! Selection reading through Accessibility (slice S6).
+//! Selection reading through Accessibility.
 //!
 //! An empty answer is reported as it is; some applications give it while text is selected
 //! (`app_kind::trusts_empty_selection`). `AXValue` is read only by `screen_text`: in a
@@ -138,7 +138,7 @@ fn dom_classes(element: &AXUIElement) -> Option<Vec<String>> {
 }
 
 /// The integrated terminal of VS Code takes its keys in an element with such a class
-/// (measured: artifacts/47-vscode-panel-measurement.md). A list without any class proves
+/// (measured). A list without any class proves
 /// nothing.
 fn is_text_area_outside_terminal(role: &str, classes: Option<&[String]>) -> bool {
     role == "AXTextArea"

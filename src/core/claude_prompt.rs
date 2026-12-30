@@ -1,12 +1,12 @@
 //! What Claude Code's input field looks like in the text of a terminal screen.
 //!
 //! Everything that depends on the look of Claude Code is here: if it changes, the field is not
-//! found and only the sound is given. Measured in Ghostty (artifacts/36): the first row of the
+//! found and only the sound is given. Measured in Ghostty: the first row of the
 //! field is the prompt sign, a no-break space and the text; further rows (wrapped by Claude
 //! Code itself, or a second line, which look the same) start with two spaces; a rule line
 //! follows, and one stands above the first row. Blanks at the end of a row are not in the text,
 //! and neither is the cursor. A session that has a name carries it in the line above the field
-//! (artifacts/71); the line under the field stays plain.
+//! (measured); the line under the field stays plain.
 
 /// U+276F and a no-break space: the start of the input field. Choices in a question have an
 /// ordinary space after the sign.

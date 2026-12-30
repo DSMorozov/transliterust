@@ -1,4 +1,4 @@
-//! Application identifiers: terminals, browsers, line-copy editors (slice S6).
+//! Application identifiers: terminals, browsers, line-copy editors.
 
 use crate::core::types::AppKind;
 
@@ -76,8 +76,8 @@ pub fn is_vscode_family(bundle_id: &str) -> bool {
     VSCODE_FAMILY.contains(&bundle_id)
 }
 
-/// Applications measured to copy nothing on Cmd+C when nothing is selected
-/// (artifacts/03-s0-results.md). Only here may any copied text count as a selection when
+/// Applications measured to copy nothing on Cmd+C when nothing is selected.
+/// Only here may any copied text count as a selection when
 /// neither Accessibility nor the editor's own note proves one. Unknown applications are not
 /// guessed about: add one only after measuring it.
 const COPIES_NOTHING_WITHOUT_SELECTION: &[&str] = &[

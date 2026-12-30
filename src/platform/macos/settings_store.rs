@@ -1,4 +1,4 @@
-//! Settings kept in `NSUserDefaults` (slice S13).
+//! Settings kept in `NSUserDefaults`.
 //!
 //! `enabled` and `doublePressGapMs` are written by the panel. `layoutPair` and
 //! `excludedApps` are hidden keys that the user sets with `defaults write`; they are

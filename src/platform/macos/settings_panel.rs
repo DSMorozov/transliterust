@@ -1,4 +1,4 @@
-//! Drop-down settings panel (slice S13).
+//! Drop-down settings panel.
 //!
 //! [`PanelModel`] holds the behaviour and has no user interface, so it is tested against
 //! a fake `AppControl`. [`SettingsPanel`] is the thin AppKit layer over it.

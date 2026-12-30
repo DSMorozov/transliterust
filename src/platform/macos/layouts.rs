@@ -1,4 +1,4 @@
-//! Installed system layouts: tables, current, select (slice S4).
+//! Installed system layouts: tables, current, select.
 //!
 //! Every system call here goes through TIS, which is main thread only. The tables and the
 //! current layout are cached, so that other threads never call the system: `reload` and

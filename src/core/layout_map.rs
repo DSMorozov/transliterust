@@ -1,4 +1,4 @@
-//! Key to character tables of the layouts in use (filled by S4, queried by S3).
+//! Key to character tables of the layouts in use (filled from the system layouts, queried by the conversion).
 
 use std::collections::HashMap;
 

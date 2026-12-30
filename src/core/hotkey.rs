@@ -1,4 +1,4 @@
-//! Double left Shift state machine (slice S2).
+//! Double left Shift state machine.
 //!
 //! The trigger is two short taps of left Shift and it fires on the second release, so no
 //! key is posted while Shift is physically held.

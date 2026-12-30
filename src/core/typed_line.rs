@@ -1,4 +1,4 @@
-//! Buffer of the keys typed on the current line and its edit state (slice S2).
+//! Buffer of the keys typed on the current line and its edit state.
 //!
 //! Typed keys are kept only in memory, at most one line, and are never logged.
 //!

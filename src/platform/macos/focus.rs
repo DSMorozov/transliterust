@@ -1,4 +1,4 @@
-//! Application switch notifications (slice S7).
+//! Application switch notifications.
 
 use std::ptr::NonNull;
 

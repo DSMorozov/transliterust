@@ -1,4 +1,4 @@
-//! The engine behind the event tap and the worker that carries out a plan (slice S9).
+//! The engine behind the event tap and the worker that carries out a plan.
 //!
 //! [`Engine`] runs on the tap thread: it follows the typed line and, on a trigger, sends a
 //! [`Job`] to the worker and asks for the user's keys to be held. [`Worker`] runs on its own
@@ -1519,7 +1519,7 @@ where
     }
 
     /// A selection that the program in the terminal made at a drag: one Backspace removes it
-    /// (measured: artifacts/50 and 54), and the field is read to see that it did, before the
+    /// (measured), and the field is read to see that it did, before the
     /// converted text is typed. Then Ctrl+E brings the cursor to the end of the line.
     ///
     /// Once the Backspace is sent the operation is not given up, which would leave the text
@@ -1890,7 +1890,7 @@ where
     /// button (else the engine would not ask), so the cursor is at the end of the line. A
     /// marker typed there shows that the field still holds the text, and how many blanks the
     /// screen does not show at its end. Then Left to the text, Backspaces, the original, and
-    /// Ctrl+E (measured: artifacts/54).
+    /// Ctrl+E (measured).
     fn turn_back_live(&self, job: &Operation, last: &Replaced, live: &Live, to: &LayoutMap) {
         let here = self.screen.field(SCREEN_LIMIT) == Some(live.area);
         let steps = live.steps.filter(|&steps| steps <= MAX_STEPS);
@@ -4738,7 +4738,7 @@ mod tests {
         assert_eq!(record(rig).1[3], rule);
     }
 
-    /// Live run 58, case 13: a new drag while the screen had not yet drawn the Backspace.
+    /// Seen in a live test: a new drag while the screen had not yet drawn the Backspace.
     #[test]
     fn a_new_drag_during_the_operation_does_not_leave_the_word_erased() {
         let mut rig = live("x gh y", "gh");

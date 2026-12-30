@@ -116,7 +116,7 @@ pub trait SettingsStore {
     fn save(&self, settings: &Settings);
 }
 
-/// What the settings panel can ask of the application (implemented in slice S9).
+/// What the settings panel can ask of the application.
 pub trait AppControl {
     fn status(&self) -> Status;
     fn apply(&self, settings: Settings);

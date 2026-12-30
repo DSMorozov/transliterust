@@ -1,4 +1,4 @@
-//! Clipboard save, copy, paste and restore (slice S6).
+//! Clipboard save, copy, paste and restore.
 //!
 //! Both operations block for a bounded time and belong on the worker thread. Every item and
 //! type of the user's clipboard is saved first; if that is not possible, the clipboard is not

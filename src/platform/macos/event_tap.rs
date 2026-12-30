@@ -1,4 +1,4 @@
-//! Event taps, holding and replay of user keys (slice S5).
+//! Event taps, holding and replay of user keys.
 //!
 //! Two taps run on their own thread: an active one for the keyboard, which can hold keys,
 //! and a listen-only one for mouse buttons, so that the mouse can never be blocked.
@@ -73,7 +73,7 @@ const CURSOR_CODES: [u16; 9] = [115, 116, 117, 119, 121, 123, 124, 125, 126];
 const DEVICE_LEFT_SHIFT: u64 = 0x2;
 const DEVICE_RIGHT_SHIFT: u64 = 0x4;
 
-/// Receiver of the input seen by the taps (the engine of slice S9).
+/// Receiver of the input seen by the taps (the engine).
 ///
 /// Both methods run while the tap holds its lock, usually inside the tap callback: they must
 /// be quick, must not wait for anything and must not call `TapHandle`.

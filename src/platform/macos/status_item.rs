@@ -1,6 +1,6 @@
-//! Menu bar icon (slice S13). A click opens the settings panel in a popover.
+//! Menu bar icon. A click opens the settings panel in a popover.
 //!
-//! Slice S9 creates one [`MenuBar`] on the main thread and calls [`MenuBar::refresh`]
+//! The application creates one [`MenuBar`] on the main thread and calls [`MenuBar::refresh`]
 //! when the permission or another part of the status changes.
 
 use std::cell::{Cell, RefCell};

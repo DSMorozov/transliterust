@@ -1,4 +1,4 @@
-//! Context to plan: what to erase, type or paste (slices S9 and S10).
+//! Context to plan: what to erase, type or paste.
 //!
 //! [`plan`] is the last word; the selection goes through [`selected_text`],
 //! [`replace_selection`] and, for the turn back, [`turn_back`].
@@ -116,7 +116,7 @@ pub struct TerminalRule {
 /// The terminal rule, the one place to change after further measurements: in which terminals
 /// a selection found in the typed line is replaced. Everywhere else it gives the sound.
 ///
-/// Measured (artifacts/22-live-tests.md): in Terminal.app a mouse selection is readable and
+/// Measured: in Terminal.app a mouse selection is readable and
 /// drag, double click and single click leave the cursor at the end of the line. In Ghostty a
 /// drag leaves it, a double or single click moves it.
 pub fn terminal_replaces(bundle_id: &str) -> Option<TerminalRule> {
