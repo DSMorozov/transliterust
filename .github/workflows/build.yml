@@ -1,6 +1,7 @@
 # Checks and builds the application after every update of main, and signs it with the
 # certificate from two repository secrets (set them with scripts/ci-set-signing-secrets.sh).
 # Without the secrets the checks still run, and the job then fails at the signing step.
+# release.yml calls this workflow too, so that a release is built and signed in the same way.
 #
 # Nothing here may print the name of the signing identity: it is private.
 name: build
@@ -9,6 +10,17 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      asset_name:
+        description: Name of the zip and of the artifact, without ".zip"
+        type: string
+        required: true
+    secrets:
+      MACOS_CERTIFICATE_P12_BASE64:
+        required: true
+      MACOS_CERTIFICATE_PASSWORD:
+        required: true
 
 permissions:
   contents: read
@@ -87,6 +99,9 @@ jobs:
           security list-keychains -d user -s "$keychain" login.keychain-db
 
       - name: Sign, verify and package
+        env:
+          # Given by release.yml; empty otherwise, and the zip is named after the commit.
+          REQUESTED_NAME: ${{ inputs.asset_name }}
         run: |
           keychain="$RUNNER_TEMP/signing.keychain-db"
           identity=$(security find-identity -v -p codesigning "$keychain" |
@@ -114,9 +129,10 @@ jobs:
           fi
           echo "signature verified"
 
-          name="Transliterust-$(git rev-parse --short HEAD)"
-          # ditto keeps what the signature needs.
-          ditto -c -k --keepParent "$app" "$RUNNER_TEMP/$name.zip"
+          name=${REQUESTED_NAME:-Transliterust-$(git rev-parse --short HEAD)}
+          # ditto keeps what the signature needs. The signature is inside the files, so no
+          # extended attributes are packed: other unpackers would turn them into stray files.
+          ditto -c -k --keepParent --norsrc --noextattr "$app" "$RUNNER_TEMP/$name.zip"
           echo "ARTIFACT_NAME=$name" >>"$GITHUB_ENV"
 
       - name: Delete the keychain
