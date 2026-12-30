@@ -177,6 +177,11 @@ impl TypedLine {
         self.keys.is_empty()
     }
 
+    /// Whether the cursor may be inside a word whose start is not known.
+    pub fn is_mid_word(&self) -> bool {
+        self.mid_word
+    }
+
     /// Forgets the line after text was replaced as a whole: the next keys may continue the
     /// last word of that text, so nothing is remembered until a Space or a reset.
     pub fn lose(&mut self) {

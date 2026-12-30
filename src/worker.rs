@@ -106,7 +106,8 @@ pub struct Line {
     /// The focus was found in a password field and nothing has moved it since: the keys
     /// typed now are not recorded.
     secret: bool,
-    /// A key was left out meanwhile.
+    /// A key was dropped or left out meanwhile, or the start of the word was already
+    /// unknown: what follows is not to pass for a whole word.
     skipped: bool,
     memory: FieldMemory<Remembered>,
     /// The mouse was dragged in a terminal after the last typed key.
@@ -294,6 +295,9 @@ impl Line {
 
     /// The focus is in a password field: nothing typed there may stay.
     fn hide_secret(&mut self) {
+        // Noted before the line is dropped, and never taken back by a further such answer:
+        // the answer may be out of date, and the word then goes on in an ordinary field.
+        self.skipped |= !self.typed.is_empty() || self.typed.is_mid_word();
         self.typed
             .on_event(&InputEvent::Interrupted, AppKind::Ordinary);
         self.field = None;
@@ -303,7 +307,6 @@ impl Line {
         self.before = Before::NotWanted;
         self.live = false;
         self.secret = true;
-        self.skipped = false;
     }
 
     /// The focus is not in a password field.
@@ -5455,6 +5458,185 @@ mod tests {
     }
 
     const PASSWORD: &str = "password_field";
+
+    fn remembered(rig: &Rig) -> usize {
+        rig.shared().line().typed.snapshot().keys.len()
+    }
+
+    /// The word left unremembered ends at a Space; the one after it is whole.
+    fn next_word_is_remembered(rig: &mut Rig) {
+        typed_and_served(rig, &[SPACE, 5, 4]);
+        assert_eq!(rig.shared().line().typed.snapshot().last_word().len(), 2);
+    }
+
+    /// The question asked at a click may be answered before the application has moved the
+    /// focus out of the password field.
+    #[test]
+    fn a_word_that_lost_its_first_key_to_an_old_answer_is_not_remembered_in_part() {
+        let mut rig = Rig::new();
+        password(&rig, Some(true));
+        click(&mut rig);
+        serve(&mut rig);
+        password(&rig, Some(false));
+        typed_and_served(&mut rig, &[5, 4, 5, 4, 5, 4]);
+        assert_eq!(remembered(&rig), 0);
+        next_word_is_remembered(&mut rig);
+    }
+
+    #[test]
+    fn a_word_that_lost_keys_to_two_old_answers_is_not_remembered_in_part() {
+        let mut rig = Rig::new();
+        password(&rig, Some(true));
+        click(&mut rig);
+        serve(&mut rig);
+        typed_and_served(&mut rig, &[5, 4]);
+        password(&rig, Some(false));
+        rig.worker.perform(Job::Guard);
+        typed_and_served(&mut rig, &[5, 4, 5, 4]);
+        assert_eq!(remembered(&rig), 0);
+        next_word_is_remembered(&mut rig);
+    }
+
+    /// One old answer is enough where a key comes before it and the periodic look before
+    /// the next key.
+    #[test]
+    fn a_key_dropped_by_a_late_old_answer_leaves_the_rest_of_the_word_out() {
+        let mut rig = Rig::new();
+        click(&mut rig);
+        rig.typed(&[5]);
+        password(&rig, Some(true));
+        serve(&mut rig);
+        password(&rig, Some(false));
+        rig.worker.perform(Job::Guard);
+        typed_and_served(&mut rig, &[4, 5, 4, 5, 4]);
+        assert_eq!(remembered(&rig), 0);
+        next_word_is_remembered(&mut rig);
+    }
+
+    /// An old answer corrected before any key costs nothing.
+    #[test]
+    fn an_old_answer_put_right_before_the_first_key_loses_nothing() {
+        let mut rig = Rig::new();
+        password(&rig, Some(true));
+        click(&mut rig);
+        serve(&mut rig);
+        password(&rig, Some(false));
+        rig.worker.perform(Job::Guard);
+        typed_and_served(&mut rig, &[5, 4, 5]);
+        assert_eq!(remembered(&rig), 3);
+    }
+
+    /// A slow application answers after some of the keys, or never: the delay is given here
+    /// as the number of keys typed before the answer.
+    #[test]
+    fn a_late_answer_after_an_ordinary_click_loses_nothing() {
+        for answer in [Some(false), None] {
+            for before in [5, 15, 40, 60] {
+                let mut rig = Rig::new();
+                password(&rig, answer);
+                click(&mut rig);
+                rig.typed(&[5; 60][..before]);
+                serve(&mut rig);
+                typed_and_served(&mut rig, &[5; 60][before..]);
+                assert_eq!(remembered(&rig), 60, "{answer:?} after {before}");
+            }
+        }
+    }
+
+    /// Every order of keys, answers, clicks and periodic looks, up to seven of them.
+    ///
+    /// The invariant, checked after each step: let the run be all the letters typed since
+    /// the latest word boundary (a Space or a click), in a password field or not. The letters
+    /// of the remembered last word are either none, or exactly that run; after Spaces, the
+    /// run that they ended. So a word that lost a letter is never remembered in part.
+    #[test]
+    fn no_order_of_keys_and_answers_leaves_part_of_a_word() {
+        #[derive(Clone, Copy, Debug)]
+        enum Step {
+            Letter,
+            Space,
+            Click,
+            Answer(Option<bool>),
+            Look,
+        }
+        const STEPS: [Step; 7] = [
+            Step::Letter,
+            Step::Space,
+            Step::Click,
+            Step::Answer(Some(true)),
+            Step::Answer(Some(false)),
+            Step::Answer(None),
+            Step::Look,
+        ];
+        let mut rig = Rig::new();
+        let (looks, looked) = mpsc::channel();
+        let (mut sequences, mut whole_words) = (0_u32, 0_u32);
+        for length in 1..=7 {
+            for number in 0..STEPS.len().pow(length) {
+                *rig.shared().line() = Line::default();
+                password(&rig, None);
+                sequences += 1;
+                let (mut run, mut ended): (Vec<u16>, bool) = (Vec::new(), false);
+                let mut rest = number;
+                for at in 0..length {
+                    let step = STEPS[rest % STEPS.len()];
+                    rest /= STEPS.len();
+                    match step {
+                        Step::Letter => {
+                            if std::mem::take(&mut ended) {
+                                run.clear();
+                            }
+                            // Each letter differs, so that a part cannot pass for the whole.
+                            let code = 100 + u16::try_from(at).unwrap();
+                            run.push(code);
+                            rig.typed(&[code]);
+                        }
+                        Step::Space => {
+                            ended = true;
+                            rig.typed(&[SPACE]);
+                        }
+                        Step::Click => {
+                            run.clear();
+                            ended = false;
+                            click(&mut rig);
+                        }
+                        Step::Answer(answer) => {
+                            password(&rig, answer);
+                            rig.worker.perform(Job::Guard);
+                        }
+                        Step::Look => {
+                            assert!(rig.shared().guard_periodically(&looks));
+                            while let Ok(job) = looked.try_recv() {
+                                rig.worker.perform(job);
+                            }
+                        }
+                    }
+                    // The answers are given by the steps alone.
+                    while rig.jobs.try_recv().is_ok() {}
+                    let word: Vec<u16> = rig
+                        .shared()
+                        .line()
+                        .typed
+                        .snapshot()
+                        .last_word()
+                        .iter()
+                        .map(|key| key.code)
+                        .filter(|&code| code != SPACE)
+                        .collect();
+                    if !word.is_empty() {
+                        whole_words += 1;
+                        let taken: Vec<Step> = (0..=at)
+                            .map(|i| STEPS[number / STEPS.len().pow(i) % STEPS.len()])
+                            .collect();
+                        assert_eq!(word, run, "{taken:?}");
+                    }
+                }
+            }
+        }
+        assert_eq!(sequences, 960_799);
+        assert!(whole_words > 0);
+        println!("{sequences} sequences, a word remembered after {whole_words} steps");
+    }
 
     #[test]
     fn keys_typed_in_a_password_field_are_not_recorded() {
