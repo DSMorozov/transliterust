@@ -168,7 +168,7 @@ Click the menu bar icon.
 
 ### Hidden settings
 
-Two settings have no control in the panel. They are read at start, so quit and reopen the
+Three settings have no control in the panel. They are read at start, so quit and reopen the
 application after a change.
 
 Ignore the double tap in some applications (bundle identifiers):
@@ -185,7 +185,15 @@ Name the two layouts yourself:
 defaults write local.transliterust layoutPair -array com.apple.keylayout.ABC com.apple.keylayout.Russian
 ```
 
-Undo with `defaults delete local.transliterust excludedApps` (or `layoutPair`).
+Keep the log line about each double tap on disk, for troubleshooting (see
+[The system log](#the-system-log)):
+
+```sh
+defaults write local.transliterust persistOutcomeLog -bool true
+```
+
+Undo with `defaults delete local.transliterust excludedApps` (or `layoutPair`, or
+`persistOutcomeLog`).
 
 ### The alert sound
 
@@ -221,7 +229,8 @@ Known limits:
 - In password managers, remote desktop and virtual machine applications that are known by name,
   selected text is not converted: it is neither read nor copied. The last typed word still is.
 - Copied files and spreadsheet cells are not converted.
-- Running a second keyboard layout switcher at the same time is not supported.
+- Another tool that reacts to a double press of left Shift will act on the same key press. This
+  has not been tested.
 - Behaviour in an application not named here has not been verified.
 
 ## Privacy and data
@@ -235,13 +244,28 @@ Universal Clipboard, system crash reports) or about other applications on your M
 ### What it does have access to
 
 - **Every key press, in every application, while it is running and enabled.** It watches the
-  keyboard system-wide and can hold back and re-send keys. This includes password fields that do
-  not switch on macOS secure input.
-- **Passwords are protected only by macOS secure input.** While an application switches secure
-  input on, the keys are not delivered to Transliterust, and within about a second it drops the
-  line it remembered. The
-  application does not itself check whether a field is a password field: if an application or web
-  page does not switch secure input on, the keys typed there are remembered like any others.
+  keyboard system-wide and can hold back and re-send keys. This includes password fields.
+- **Password fields.** Two things protect them.
+  - While an application switches macOS secure input on, the keys are not delivered to
+    Transliterust, and within about a second it drops the line it remembered.
+  - Transliterust also asks Accessibility whether the focused element is a secure text field (a
+    password field). While it is, what you type is not kept, nothing is remembered for that field,
+    and the double tap only gives the alert sound: nothing is copied, no text is read and nothing
+    is typed.
+
+  It asks after a click, a change of application or window and a key that is not ordinary typing
+  (such as Enter, Tab, an arrow or a shortcut), at the first key of a word, at the double tap, and
+  about once a second while it remembers keys. So some keys can be in memory for a moment before
+  they are dropped: normally for as long as one question to Accessibility takes (each is limited
+  to 0.1 s), and up to about a second if the focus moves to a password field by itself while you
+  are in the middle of a word. If you click elsewhere within that second, what was typed can stay
+  remembered with the field you were in before, for up to 10 minutes. Right after you leave a
+  password field, the first word may not be convertible.
+
+  **What is not covered:** a password field that neither switches secure input on nor reports
+  itself as a secure text field, for example a password prompt in a terminal without secure input,
+  or an application that gives Accessibility no description of its fields. If Accessibility does
+  not answer, the keys are treated like any others.
 - **Mouse clicks and drags** (which button and where), to know when the typed word may no longer be
   at the cursor. It cannot change them.
 - **Text on screen through Accessibility.** The permission allows reading and changing text in all
@@ -286,24 +310,44 @@ Turning **Enabled** off stops the watching and drops the remembered keys.
 Each double tap that the application sees writes **one line to the macOS system log**, also when
 nothing is converted. It contains:
 
-- the bundle identifier of the application in front (so the log shows which application you used,
+- the bundle identifier of the application in front (so the line shows which application you used,
   and when);
 - the kind of application, numbers (length of the selection, number of keys, clicks, matches),
   the names of the rule and path taken, and the time it took.
 
-It never contains typed, selected or clipboard text. The application also logs its own start,
-permission changes, layout errors and failures, without your text. macOS keeps these lines on disk
-for a limited time. To see them:
+It never contains typed, selected or clipboard text.
+
+**By default macOS keeps this line in memory only.** It is written at the "info" level, which
+according to Apple's documentation is not saved to disk unless logging is configured to do so;
+tools that collect logs (`log collect`, a system diagnosis) can still save the lines that are in
+memory at that moment. The application also logs its own start, permission changes, layout errors
+and failures, without your text and without the application in front; macOS saves those to disk
+for a limited time.
+
+To watch the lines as they are written:
 
 ```sh
-/usr/bin/log show --last 1h --info --predicate 'subsystem == "local.transliterust"'
+/usr/bin/log stream --info --predicate 'subsystem == "local.transliterust"'
+```
+
+To see the recent ones (older lines that were only in memory are gone):
+
+```sh
+/usr/bin/log show --last 5m --info --predicate 'subsystem == "local.transliterust"'
+```
+
+To have macOS save the line about each double tap to disk, for troubleshooting, set the hidden
+setting and start the application again:
+
+```sh
+defaults write local.transliterust persistOutcomeLog -bool true
 ```
 
 ### Network, storage, distribution
 
 - No network code, no update check, no analytics, no crash reporting.
 - Stored settings: whether it is enabled and the double-press pause, in the preferences domain
-  `local.transliterust` (plus the two hidden settings, if you write them). It also reads macOS's
+  `local.transliterust` (plus the three hidden settings, if you write them). It also reads macOS's
   setting for the input source shortcuts. It writes no other files.
 - The only permission it asks for is the one [above](#grant-the-permission). A login item exists
   only if you turn on **Launch at login**.
@@ -376,6 +420,7 @@ hotkey app=com.apple.TextEdit kind=Ordinary path=last_word ax=not_asked read=not
 | --- | --- |
 | `panel_open`, `excluded_application` | Close the panel, or check `excludedApps`. |
 | `secure_input` | A password prompt, or an application that keeps secure input on. |
+| `password_field` | The cursor is in a password field; nothing is converted there. |
 | `no_layout_pair`, `layout_outside_pair` | Check which layouts are enabled and active. |
 | `nothing_remembered` | No typed word is known; select the text. |
 | `no_selection_found`, `selection_cannot_be_used` | The application does not give out the selection. |
