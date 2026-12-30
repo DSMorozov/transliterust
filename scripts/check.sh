@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Checks to pass before a change goes to main: format, lints, tests, Info.plist.
 # Installs nothing, but on a fresh clone cargo downloads the crates listed in Cargo.lock from
-# the network. The Rust toolchain is not pinned: as warnings are errors (-D warnings), a Rust
-# update can make the checks fail on unchanged code. This is accepted knowingly.
+# the network. The Rust toolchain is pinned only for the build on GitHub
+# (.github/workflows/build.yml): as warnings are errors (-D warnings), a local Rust update can
+# make the checks fail on unchanged code. This is accepted knowingly.
 # Run from anywhere inside the repository: scripts/check.sh
 #
 # The pre-push hook (.githooks/pre-push) runs this script. On a fresh clone enable it once:
