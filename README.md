@@ -1,0 +1,406 @@
+# Transliterust
+
+A macOS menu bar application for text typed in the wrong keyboard layout. Tap the left Shift key
+twice: Transliterust re-types the text in the other layout and switches to that layout.
+
+## What it does
+
+```text
+typed with the ABC layout:  ghbdtn
+after double left Shift:    привет        (the layout is now Russian)
+after double left Shift:    ghbdtn        (turned back)
+```
+
+- **Trigger:** two quick taps of the left Shift key.
+- **What is converted:** the selected text. If nothing is selected, the last word you typed.
+- **Turn back:** a second double tap, with nothing typed or clicked in between, restores the
+  previous text.
+- **Which two layouts:** the first Latin layout and the first Cyrillic layout in the order of the
+  system list. If there is no such pair and exactly two layouts are enabled, those two. You can
+  also [name the pair yourself](#hidden-settings). With three or more layouts and no such pair,
+  nothing is converted and the settings panel says `Layouts: no suitable pair`.
+
+When the application cannot be sure what it would change, it changes nothing.
+
+## Requirements
+
+- macOS 14 or later.
+- Built and tested on Apple silicon. The released application is built for Apple silicon only;
+  Intel Macs are not built or tested.
+- Two enabled keyboard layouts that form a pair as described above (for example ABC and Russian).
+
+## Install
+
+The application is downloaded from the
+[Releases page](https://github.com/DSMorozov/transliterust/releases). The download is
+`Transliterust-<version>.zip`, with a checksum in `Transliterust-<version>.zip.sha256`.
+
+### With Finder
+
+1. Open the [Releases page](https://github.com/DSMorozov/transliterust/releases) and download
+   `Transliterust-<version>.zip` of the latest release.
+2. Double-click the zip to unpack it. (Some browsers unpack it on their own.)
+3. Drag `Transliterust.app` to the **Applications** folder.
+4. Open `Transliterust.app` from Applications. macOS refuses to open it, because the build is not
+   notarized by Apple. Close the message with **Done** (not **Move to Trash**).
+5. Open **System Settings > Privacy & Security**, scroll down to the message about Transliterust
+   and click **Open Anyway**. Confirm with your password or Touch ID.
+6. The icon appears in the menu bar. The application has no Dock icon and no window of its own.
+7. [Grant the permission](#grant-the-permission).
+
+### With Terminal
+
+This needs the [GitHub CLI](https://cli.github.com) (`gh`). While the repository is private, `gh`
+must be signed in (`gh auth login`) with an account that has access to it.
+
+1. Go to an empty temporary folder:
+
+   ```sh
+   cd "$(mktemp -d)"
+   ```
+
+2. Download the latest release:
+
+   ```sh
+   gh release download --repo DSMorozov/transliterust --pattern 'Transliterust-*'
+   ```
+
+3. Check the download. The command must print `OK`:
+
+   ```sh
+   shasum -a 256 -c Transliterust-*.zip.sha256
+   ```
+
+4. Unpack into Applications:
+
+   ```sh
+   ditto -x -k Transliterust-*.zip /Applications
+   ```
+
+5. Start it:
+
+   ```sh
+   open /Applications/Transliterust.app
+   ```
+
+6. [Grant the permission](#grant-the-permission).
+
+A file downloaded this way is not normally marked as downloaded from the internet, so macOS does
+not show the block described above. It also means that macOS does not check it for you: install
+only from this repository.
+
+### Update
+
+One line: download, check, quit the running application, replace it, start it.
+
+```sh
+d=$(mktemp -d) && gh release download --repo DSMorozov/transliterust --pattern 'Transliterust-*' --dir "$d" && (cd "$d" && shasum -a 256 -c Transliterust-*.zip.sha256) && osascript -e 'quit app id "local.transliterust"' && rm -rf /Applications/Transliterust.app && ditto -x -k "$d"/Transliterust-*.zip /Applications && open /Applications/Transliterust.app
+```
+
+The permission is tied to the application's identifier and signature. If a release is signed with
+a different certificate, macOS asks for the permission again.
+
+### Uninstall
+
+1. If you turned on **Launch at login**, turn it off in the settings panel.
+2. Click **Quit** in the settings panel.
+3. Delete the application and its settings:
+
+   ```sh
+   rm -rf /Applications/Transliterust.app
+   defaults delete local.transliterust
+   ```
+
+4. In **System Settings > Privacy & Security**, open the section named in the table below, select
+   Transliterust and remove it with the **-** button.
+5. In **System Settings > General > Login Items**, remove Transliterust if it is still listed.
+
+### Grant the permission
+
+Transliterust needs one permission. The section of **System Settings > Privacy & Security** that
+holds it depends on the macOS version:
+
+| macOS | Section |
+| --- | --- |
+| 14 to 26 | **Accessibility** |
+| 27.0 to 27.2 | **Device Control and Data Access** |
+| 27.3 and later | **System & App Protection Override** |
+
+1. Click the menu bar icon to open the settings panel. While the permission is missing, the icon is
+   a warning triangle, the panel says for example `Accessibility: not granted. Add transliterust
+   and allow full access.` and shows a button that opens the section.
+2. In that section, add Transliterust (the **+** button, if it is not listed) and turn it on.
+3. On macOS 27.3 and later, turn on **Control Your Entire Mac and All Apps** for it. With less
+   than that the panel says `limited access` and nothing is converted.
+4. If the panel says that the keyboard cannot be watched, quit Transliterust and open it again.
+
+### Launch at login
+
+Turn on **Launch at login** in the settings panel. If macOS asks for approval, allow Transliterust
+in **System Settings > General > Login Items**.
+
+## Use
+
+### The double tap
+
+- Each tap is short (held for at most 250 ms). The pause between the taps is at most 300 ms by
+  default.
+- Caps Lock may be on. With Command, Control, Option, Fn or the right Shift held, nothing happens.
+- Keys you type while a conversion is running are held and sent afterwards: for at most 800 ms
+  with the last typed word, for a few seconds at most while a selection is handled.
+
+### Settings panel
+
+Click the menu bar icon.
+
+- **Enabled** - when off, the application stops watching the keyboard and mouse.
+- **Double-press pause** - 200 to 500 ms.
+- **Launch at login**.
+- A status text (permission, secure input, the layout pair), the version and the build.
+- A button to the permission's section, shown while the permission is missing.
+- **Quit**.
+
+### Menu bar icon
+
+- Two key caps with the letters of the pair; the active layout is in front.
+- Dimmed: switched off.
+- Warning triangle: the permission is missing or the keyboard cannot be watched.
+
+### Hidden settings
+
+Two settings have no control in the panel. They are read at start, so quit and reopen the
+application after a change.
+
+Ignore the double tap in some applications (bundle identifiers):
+
+```sh
+defaults write local.transliterust excludedApps -array com.apple.TextEdit com.apple.Notes
+```
+
+This only disables the hot key there. The application still sees the keys you type in them.
+
+Name the two layouts yourself:
+
+```sh
+defaults write local.transliterust layoutPair -array com.apple.keylayout.ABC com.apple.keylayout.Russian
+```
+
+Undo with `defaults delete local.transliterust excludedApps` (or `layoutPair`).
+
+### The alert sound
+
+The system alert sound means that the application looked at what you asked for and changed
+nothing, because it could not do it safely. Some requests are ignored without a sound (for
+example while secure input is on, or when nothing was typed). The [log](#troubleshooting) names
+the reason.
+
+## Where it works and known limits
+
+- **Ordinary applications and browsers:** the last typed word and selected text. The last word is
+  also remembered for a text field you leave and return to (up to 8 fields, 10 minutes).
+- **Selected text** is taken from macOS Accessibility. Where that reports nothing, the application
+  copies with Command+C, and uses the copy only when something proves it is a selection. In some
+  applications this gives only the sound.
+- **Terminals** (Terminal, Ghostty, iTerm2, WezTerm, kitty, Alacritty, Warp, Hyper): the last typed
+  word. A selection is converted only in Terminal and Ghostty, and only if it is part of the
+  command you are typing and occurs there once.
+- **Claude Code's prompt:** converting a mouse selection inside the prompt works in Ghostty.
+- **VS Code, Cursor, VSCodium:** the last typed word, and a selection in the editor or in another
+  text area. Do not expect a selection in the integrated terminal to be converted.
+
+Known limits:
+
+- A selection that spans two rows of Claude Code's prompt is not converted.
+- In a terminal, a selection that the running program copies itself must be a single line of at
+  least 2 characters.
+- Do not click while a conversion is running: the new text can be typed at the place you clicked.
+- Claude Code: if the session name is so long that fewer than 10 characters of the frame line stay
+  in front of it, or if vim command mode is on, a selection is not replaced.
+- If replacing a selection in a terminal program fails its check twice in a row, that method is
+  switched off until the application is restarted.
+- In password managers, remote desktop and virtual machine applications that are known by name,
+  selected text is not converted: it is neither read nor copied. The last typed word still is.
+- Copied files and spreadsheet cells are not converted.
+- Running a second keyboard layout switcher at the same time is not supported.
+- Behaviour in an application not named here has not been verified.
+
+## Privacy and data
+
+**Transliterust does not collect or send any data: it has no network code and writes no typed,
+selected or clipboard text to disk.**
+
+That sentence is about the code of this application. It says nothing about macOS itself (iCloud,
+Universal Clipboard, system crash reports) or about other applications on your Mac.
+
+### What it does have access to
+
+- **Every key press, in every application, while it is running and enabled.** It watches the
+  keyboard system-wide and can hold back and re-send keys. This includes password fields that do
+  not switch on macOS secure input.
+- **Passwords are protected only by macOS secure input.** While an application switches secure
+  input on, the keys are not delivered to Transliterust, and within about a second it drops the
+  line it remembered. The
+  application does not itself check whether a field is a password field: if an application or web
+  page does not switch secure input on, the keys typed there are remembered like any others.
+- **Mouse clicks and drags** (which button and where), to know when the typed word may no longer be
+  at the cursor. It cannot change them.
+- **Text on screen through Accessibility.** The permission allows reading and changing text in all
+  applications. Transliterust reads the selected text and the text around the cursor. In Ghostty it
+  reads the text of the terminal during a conversion, and also right after a mouse selection that the running program copies, before any double tap. It
+  changes text only by sending keys and by pasting.
+- **The clipboard** (see below).
+
+### What it keeps in memory
+
+All of this is held only in memory and is gone when the application quits:
+
+- the keys of the line you are typing, at most 256;
+- the last replacement (the old and the new text), so that it can be turned back;
+- for up to 8 text fields, the last word or the last replacement, for 10 minutes after you leave
+  the field;
+- during a conversion, the selected text, a copy of the whole clipboard and, in a terminal, the
+  screen text it read (in Ghostty, the text of Claude Code's prompt can be held until the next
+  mouse selection).
+
+Turning **Enabled** off stops the watching and drops the remembered keys.
+
+### The clipboard
+
+- When Accessibility does not report the selection, the application presses Command+C, reads the
+  copy and puts your previous clipboard back. **For that moment the selected text is on the
+  clipboard, and a clipboard history tool or Universal Clipboard may record it.** The copy is made
+  by the other application, so Transliterust cannot mark it as private.
+- Long or multi-line results are pasted. Transliterust marks its own text as transient and limits
+  it to this Mac, but a tool that ignores the mark can still record it. If the target application
+  does not take the paste, the converted text can stay on the clipboard for up to about 10 seconds
+  before your previous content is put back.
+- Putting your previous clipboard back writes it again, which a history tool may list as a new
+  entry.
+- In a terminal, after a mouse drag, the application watches whether the clipboard changes. If the
+  running program copied the selection itself, it reads that copy when you double tap.
+- If a new copy is marked as concealed or transient (password managers do this), its text is not
+  read. Your previous clipboard is saved and put back as a whole, whatever it holds.
+
+### The system log
+
+Each double tap that the application sees writes **one line to the macOS system log**, also when
+nothing is converted. It contains:
+
+- the bundle identifier of the application in front (so the log shows which application you used,
+  and when);
+- the kind of application, numbers (length of the selection, number of keys, clicks, matches),
+  the names of the rule and path taken, and the time it took.
+
+It never contains typed, selected or clipboard text. The application also logs its own start,
+permission changes, layout errors and failures, without your text. macOS keeps these lines on disk
+for a limited time. To see them:
+
+```sh
+/usr/bin/log show --last 1h --info --predicate 'subsystem == "local.transliterust"'
+```
+
+### Network, storage, distribution
+
+- No network code, no update check, no analytics, no crash reporting.
+- Stored settings: whether it is enabled and the double-press pause, in the preferences domain
+  `local.transliterust` (plus the two hidden settings, if you write them). It also reads macOS's
+  setting for the input source shortcuts. It writes no other files.
+- The only permission it asks for is the one [above](#grant-the-permission). A login item exists
+  only if you turn on **Launch at login**.
+- The application is not sandboxed and not notarized. It is signed with an Apple Development
+  certificate.
+
+## Build from source
+
+Requirements: macOS 14 or later, the Xcode command line tools, Rust through `rustup` (the project
+is developed with Rust 1.101.0), and a code signing certificate in the keychain.
+
+```sh
+git clone https://github.com/DSMorozov/transliterust
+cd transliterust
+scripts/check.sh    # format, lints, tests, Info.plist
+scripts/bundle.sh   # builds and signs target/bundle/Transliterust.app
+```
+
+`bundle.sh` uses the single "Apple Development" certificate of your keychain, or the one named in
+`CODESIGN_IDENTITY`. It does not sign ad hoc: the signature must stay the same between builds,
+otherwise macOS drops the permission. It installs and starts nothing; to install your build, copy
+it with `ditto target/bundle/Transliterust.app /Applications/Transliterust.app`.
+
+To run the checks before every push, enable the hook once per clone:
+
+```sh
+git config core.hooksPath .githooks
+```
+
+### Continuous integration and releases
+
+- [`build.yml`](.github/workflows/build.yml) runs on every push to `main`: checks, build, signing,
+  signature check, and a zip kept for 14 days as a workflow artifact.
+- [`release.yml`](.github/workflows/release.yml) runs when a tag `v<version>` is pushed. It refuses
+  a tag that does not match the version in `Cargo.toml` or a commit that is not on `main`, runs the
+  same build, and publishes a GitHub release with the zip and its checksum. It does not overwrite
+  an existing release.
+
+To release:
+
+1. Set `version` in `Cargo.toml`, run `scripts/check.sh`, and commit `Cargo.toml` and
+   `Cargo.lock`. If crates changed, update `THIRD-PARTY-NOTICES.md` too.
+2. Push `main` and wait for the build to pass.
+3. Tag that commit and push the tag:
+
+   ```sh
+   git tag v0.1.0
+   git push origin v0.1.0
+   ```
+
+Signing on GitHub needs two repository secrets. Set them once, and again after the certificate is
+renewed, from a `.p12` export of the certificate:
+
+```sh
+scripts/ci-set-signing-secrets.sh --dry-run <file.p12>
+scripts/ci-set-signing-secrets.sh <file.p12>
+```
+
+## Troubleshooting
+
+Read the last lines of the log (command [above](#the-system-log)). A line looks like this:
+
+```text
+hotkey app=com.apple.TextEdit kind=Ordinary path=last_word ax=not_asked read=not_read outcome=converted rule=- selected=0 typed=6 clicks=0 matches=0 ms=40
+```
+
+`outcome` says what happened and `rule` why nothing was converted:
+
+| `rule` | Meaning and what to do |
+| --- | --- |
+| `panel_open`, `excluded_application` | Close the panel, or check `excludedApps`. |
+| `secure_input` | A password prompt, or an application that keeps secure input on. |
+| `no_layout_pair`, `layout_outside_pair` | Check which layouts are enabled and active. |
+| `nothing_remembered` | No typed word is known; select the text. |
+| `no_selection_found`, `selection_cannot_be_used` | The application does not give out the selection. |
+| `application_never_copied` | Password manager, remote desktop or virtual machine. |
+| `terminal_not_supported` | Selections are converted only in Terminal and Ghostty. |
+| `terminal_text_not_in_typed_command`, `terminal_text_found_more_than_once`, `terminal_line_not_typed_from_its_start` | Select text that occurs once in the command you typed, or retype the line. |
+
+No log line at all after a double tap: check the permission, the **Enabled** switch and the menu
+bar icon.
+
+## Licence
+
+Licensed under either of
+
+- the Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE)), or
+- the MIT licence ([LICENSE-MIT](LICENSE-MIT)),
+
+at your option.
+
+The licences of the third-party crates built into the application are in
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md). All three files are also inside the application,
+in `Contents/Resources`.
+
+### Contribution
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in
+the work by you, as defined in the Apache-2.0 licence, shall be dual licensed as above, without any
+additional terms or conditions.
