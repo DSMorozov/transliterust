@@ -14,6 +14,9 @@ pub struct Settings {
     pub layout_pair: Option<(String, String)>,
     /// Application identifiers where the hot key is ignored.
     pub excluded_apps: Vec<String>,
+    /// Troubleshooting: the line about each hot key is kept by macOS on disk. Off, it is
+    /// kept in memory only.
+    pub persist_outcome_log: bool,
 }
 
 impl Default for Settings {
@@ -23,6 +26,7 @@ impl Default for Settings {
             gap_ms: DEFAULT_GAP_MS,
             layout_pair: None,
             excluded_apps: Vec::new(),
+            persist_outcome_log: false,
         }
     }
 }

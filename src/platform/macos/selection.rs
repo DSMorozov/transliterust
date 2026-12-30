@@ -87,6 +87,11 @@ impl ScreenReader for AxSelection {
         at
     }
 
+    fn password_field(&self, limit: Duration) -> Option<bool> {
+        let focused = focused_element(limit)?;
+        password_of(attribute(&focused, "AXSubrole"))
+    }
+
     fn screen_text(&self, limit: Duration) -> Option<String> {
         let focused = focused_element(limit)?;
         let value = attribute(&focused, "AXValue").ok()?;
@@ -264,6 +269,19 @@ fn attribute(element: &AXUIElement, name: &'static str) -> Result<CFRetained<CFT
     Ok(unsafe { CFRetained::from_raw(value) })
 }
 
+/// Meaning of the answer to the `AXSubrole` request. An element without a subrole is not a
+/// password field; any other failure says nothing.
+fn password_of(answer: Result<CFRetained<CFType>, AXError>) -> Option<bool> {
+    match answer {
+        Ok(value) => value
+            .downcast::<CFString>()
+            .ok()
+            .map(|subrole| subrole.to_string() == "AXSecureTextField"),
+        Err(AXError::NoValue | AXError::AttributeUnsupported) => Some(false),
+        Err(_) => None,
+    }
+}
+
 /// Meaning of the answer to the `AXSelectedText` request.
 fn probe_of(answer: Result<CFRetained<CFType>, AXError>) -> Probe {
     match answer {
@@ -284,6 +302,19 @@ fn probe_of(answer: Result<CFRetained<CFType>, AXError>) -> Probe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_secure_subrole_is_a_password_field() {
+        let answer = |subrole: &str| {
+            let value: CFRetained<CFType> = CFString::from_str(subrole).into();
+            password_of(Ok(value))
+        };
+        assert_eq!(answer("AXSecureTextField"), Some(true));
+        assert_eq!(answer("AXSearchField"), Some(false));
+        assert_eq!(password_of(Err(AXError::NoValue)), Some(false));
+        assert_eq!(password_of(Err(AXError::AttributeUnsupported)), Some(false));
+        assert_eq!(password_of(Err(AXError::CannotComplete)), None);
+    }
 
     fn string(text: &str) -> Result<CFRetained<CFType>, AXError> {
         Ok(CFString::from_str(text).into())

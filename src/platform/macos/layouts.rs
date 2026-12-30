@@ -77,7 +77,8 @@ impl Shared {
         };
         match select_source(source_id) {
             Ok(()) => self.current.store(id.0, Ordering::Release),
-            Err(status) => log::warn!("select: {source_id} failed with status {status}"),
+            // Not the input source: the line would say which one the user has, and when.
+            Err(status) => log::warn!("select: failed with status {status}"),
         }
     }
 }

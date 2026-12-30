@@ -1,8 +1,8 @@
 //! Settings kept in `NSUserDefaults`.
 //!
-//! `enabled` and `doublePressGapMs` are written by the panel. `layoutPair` and
-//! `excludedApps` are hidden keys that the user sets with `defaults write`; they are
-//! only read, so saving never overwrites them.
+//! `enabled` and `doublePressGapMs` are written by the panel. `layoutPair`, `excludedApps`
+//! and `persistOutcomeLog` are hidden keys that the user sets with `defaults write`; they
+//! are only read, so saving never overwrites them.
 
 use objc2::AllocAnyThread;
 use objc2::rc::Retained;
@@ -73,6 +73,9 @@ impl SettingsStore for DefaultsStore {
                 .unwrap_or(fallback.gap_ms),
             layout_pair: self.layout_pair(),
             excluded_apps: self.strings(ns_string!("excludedApps")).unwrap_or_default(),
+            persist_outcome_log: self
+                .number(ns_string!("persistOutcomeLog"))
+                .map_or(fallback.persist_outcome_log, |n| n.boolValue()),
         }
         .sanitized()
     }
@@ -168,6 +171,18 @@ mod tests {
         let loaded = domain.store().load();
         assert_eq!(loaded.layout_pair, Some(("one".into(), "two".into())));
         assert_eq!(loaded.excluded_apps, ["com.example.app"]);
+    }
+
+    #[test]
+    fn the_outcome_log_is_persisted_only_when_the_hidden_key_says_so() {
+        let domain = TestDomain::new();
+        let store = domain.store();
+        assert!(!store.load().persist_outcome_log);
+        set(&store, "persistOutcomeLog", &strings(&["yes"]));
+        assert!(!domain.store().load().persist_outcome_log);
+        set(&store, "persistOutcomeLog", &NSNumber::new_bool(true));
+        store.save(&Settings::default());
+        assert!(domain.store().load().persist_outcome_log);
     }
 
     #[test]

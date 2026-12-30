@@ -32,7 +32,7 @@ use crate::core::field_memory::FieldMemory;
 use crate::core::hotkey::DoubleTap;
 use crate::core::layout_map::{LayoutMap, LayoutPair};
 use crate::core::live_field::{self, Removed, Slot};
-use crate::core::outcome::{Ax, Details, Outcome, Path, Read, Record, Rule};
+use crate::core::outcome::{Ax, Details, Outcome, Path, Read, Record, Rule, log_level};
 use crate::core::planner;
 use crate::core::settings::Settings;
 use crate::core::typed_line::TypedLine;
@@ -103,6 +103,11 @@ pub struct Line {
     acts: u64,
     /// The field the line is typed in, if it was identified.
     field: Option<FieldId>,
+    /// The focus was found in a password field and nothing has moved it since: the keys
+    /// typed now are not recorded.
+    secret: bool,
+    /// A key was left out meanwhile.
+    skipped: bool,
     memory: FieldMemory<Remembered>,
     /// The mouse was dragged in a terminal after the last typed key.
     drag: Option<drag::Watch>,
@@ -260,7 +265,56 @@ impl Line {
                 self.field = None;
             }
         }
+        if self.secret {
+            match event {
+                InputEvent::Key {
+                    class:
+                        KeyClass::Character | KeyClass::Space | KeyClass::Backspace | KeyClass::Unseen,
+                    ..
+                } => {
+                    self.skipped = true;
+                    return;
+                }
+                // The focus may have left the field: recording goes on, and the worker
+                // looks again.
+                InputEvent::MouseDown { .. }
+                | InputEvent::FocusChanged
+                | InputEvent::Key {
+                    class: KeyClass::Reset | KeyClass::NewLine | KeyClass::Switch,
+                    ..
+                } => {
+                    self.secret = false;
+                    self.skipped = false;
+                }
+                _ => {}
+            }
+        }
         self.typed.on_event(event, app);
+    }
+
+    /// The focus is in a password field: nothing typed there may stay. `field` is that one.
+    fn hide_secret(&mut self, field: Option<FieldId>) {
+        self.typed
+            .on_event(&InputEvent::Interrupted, AppKind::Ordinary);
+        if let Some(field) = field {
+            self.memory.remove(field);
+        }
+        self.field = None;
+        self.home = None;
+        self.replaced = None;
+        self.drag = None;
+        self.before = Before::NotWanted;
+        self.live = false;
+        self.secret = true;
+        self.skipped = false;
+    }
+
+    /// The focus is not in a password field.
+    fn end_secret(&mut self) {
+        // What was left out may be the start of the word being typed now.
+        if std::mem::take(&mut self.secret) && std::mem::take(&mut self.skipped) {
+            self.typed.lose();
+        }
     }
 
     /// Follows the drag in a terminal and whether the selection it made in the program there
@@ -341,9 +395,15 @@ impl Line {
 /// Where the record of each trigger goes: the system log, or a test.
 pub struct Journal(pub Box<dyn Fn(&Record) + Send + Sync>);
 
+impl Journal {
+    pub fn system_log(level: log::Level) -> Self {
+        Self(Box::new(move |record| log::log!(level, "{record}")))
+    }
+}
+
 impl Default for Journal {
     fn default() -> Self {
-        Self(Box::new(|record| log::info!("{record}")))
+        Self::system_log(log_level(false))
     }
 }
 
@@ -388,6 +448,20 @@ struct Awaited {
 }
 
 impl Shared {
+    pub fn with_journal(journal: Journal) -> Self {
+        Self {
+            journal,
+            ..Self::default()
+        }
+    }
+
+    /// Whether there are keys that the focus may have left in the wrong place, or keys are
+    /// left out: the worker is then to look at the focused element.
+    pub fn holds_keys(&self) -> bool {
+        let line = self.line();
+        line.secret || !line.typed.is_empty()
+    }
+
     fn screen_read(&self) -> MutexGuard<'_, Option<Instant>> {
         self.screen_read
             .lock()
@@ -461,6 +535,8 @@ impl Shared {
 #[derive(Debug)]
 pub enum Job {
     Operation(Box<Operation>),
+    /// Look whether the focus is in a password field.
+    Guard,
     /// A word was started: identify the field of line `serial`.
     Identify(u64),
     /// The text of the focused field was edited: what is kept for it no longer holds.
@@ -617,6 +693,7 @@ impl<L: LayoutProvider> Engine<L> {
             _ => event,
         };
         let mut line = self.shared.line();
+        let serial = line.serial;
         // The one terminal whose screen is read.
         let shows_screen = front.kind == AppKind::Terminal
             && planner::terminal_replaces(&front.id).is_some_and(|rule| rule.screen_text);
@@ -692,6 +769,19 @@ impl<L: LayoutProvider> Engine<L> {
                 }
                 _ => {}
             }
+        }
+        // Whether the keys now go to a password field is asked of the worker: after whatever
+        // may have moved the focus, at the first key of a word, and while keys are left out.
+        let key = matches!(
+            seen,
+            InputEvent::Key {
+                class: KeyClass::Character | KeyClass::Space,
+                ..
+            }
+        );
+        if line.serial != serial || (key && (line.secret || line.typed.starts_word())) {
+            // A lost worker is noticed at the next trigger.
+            let _ = self.jobs.send(Job::Guard);
         }
         if active && app_kind::keeps_memory(&front.id) {
             self.follow(seen, &line);
@@ -903,7 +993,7 @@ impl<R: ReleaseKeys> Drop for Finish<'_, R> {
 /// old behind requests to the application, then the latest `Identify`.
 fn in_order(jobs: impl Iterator<Item = Job>) -> VecDeque<Job> {
     let mut ordered = VecDeque::new();
-    let (mut forget, mut identify) = (false, None);
+    let (mut forget, mut identify, mut guard) = (false, None, false);
     for job in jobs {
         match job {
             Job::Operation(_)
@@ -915,12 +1005,14 @@ fn in_order(jobs: impl Iterator<Item = Job>) -> VecDeque<Job> {
                 ordered.push_back(job);
             }
             Job::Identify(_) => identify = Some(job),
+            Job::Guard => guard = true,
             Job::Forget => forget = true,
         }
     }
     if forget {
         ordered.push_front(Job::Forget);
     }
+    ordered.extend(guard.then_some(Job::Guard));
     ordered.extend(identify);
     ordered
 }
@@ -1142,6 +1234,9 @@ where
         match job {
             Job::Operation(job) => self.operate(&job),
             Job::Identify(serial) => self.identify(serial),
+            Job::Guard => {
+                self.in_password_field();
+            }
             Job::Forget => self.forget_field(),
             Job::Press(press) => self.note_press(press),
             Job::Home(serial) => self.note_home(serial),
@@ -1158,7 +1253,28 @@ where
         }
     }
 
+    /// Looks whether the focus is in a password field and drops or takes up the line
+    /// accordingly. Where that cannot be read, things stay as they were.
+    fn in_password_field(&self) -> bool {
+        match self.screen.password_field(SCREEN_LIMIT) {
+            Some(true) => {
+                let field = self.screen.field(SCREEN_LIMIT);
+                self.shared.line().hide_secret(field);
+                true
+            }
+            Some(false) => {
+                self.shared.line().end_secret();
+                false
+            }
+            None => self.shared.line().secret,
+        }
+    }
+
     fn identify(&self, serial: u64) {
+        // Nothing of a password field is ever kept for it.
+        if self.in_password_field() {
+            return;
+        }
         let field = self.screen.field(SCREEN_LIMIT);
         let mut line = self.shared.line();
         if line.serial == serial {
@@ -1189,6 +1305,11 @@ where
             keys: &self.keys,
             shared: &self.shared,
         };
+        // Before any text is read and anything is sent.
+        if self.in_password_field() {
+            job.note(|d| d.typed = 0);
+            return self.refuse(job, Rule::PasswordField);
+        }
         // A paste is still awaited in the place it was sent to: the clipboard is in use.
         if !matches!(job.task, Task::LastWord) {
             self.end_stale_wait();
@@ -2311,9 +2432,15 @@ mod tests {
         at_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         /// The focused text area outside the terminal.
         area: Mutex<Option<FieldId>>,
+        /// What the focused element is said to be.
+        password: Arc<Mutex<Option<bool>>>,
     }
 
     impl ScreenReader for Screen {
+        fn password_field(&self, _limit: Duration) -> Option<bool> {
+            *self.password.lock().unwrap()
+        }
+
         fn screen_text(&self, _limit: Duration) -> Option<String> {
             self.reads.lock().unwrap().push(Instant::now());
             if let Some(happens) = self.at_read.lock().unwrap().take() {
@@ -2475,6 +2602,7 @@ mod tests {
                         reads: Mutex::default(),
                         at_read: Mutex::default(),
                         area: Mutex::default(),
+                        password: Arc::default(),
                     },
                     clipboard: Board {
                         log: log.clone(),
@@ -3291,7 +3419,9 @@ mod tests {
         click(&mut rig);
         rig.shows("gh ", false);
         assert!(rig.trigger());
-        let operation = rig.jobs.try_recv().unwrap();
+        let operation = std::iter::from_fn(|| rig.jobs.try_recv().ok())
+            .find(|job| matches!(job, Job::Operation(_)))
+            .unwrap();
         let queued = [
             Job::Identify(1),
             Job::Forget,
@@ -3303,6 +3433,7 @@ mod tests {
             .iter()
             .map(|job| match job {
                 Job::Forget => "forget".into(),
+                Job::Guard => "guard".into(),
                 Job::Identify(serial) => format!("identify {serial}"),
                 Job::Operation(_) => "operation".into(),
                 Job::Settle(_) => "settle".into(),
@@ -5297,5 +5428,141 @@ mod tests {
         let shown = format!("{line:?}\n{line:#?}");
         assert!(!shown.contains("Zq7"), "text in Debug output");
         assert!(shown.contains("<9 hidden>"));
+    }
+
+    fn password(rig: &Rig, answer: Option<bool>) {
+        *rig.worker.screen.password.lock().unwrap() = answer;
+    }
+
+    /// The keys typed, each followed by what the worker does about it.
+    fn typed_and_served(rig: &mut Rig, codes: &[u16]) {
+        for &code in codes {
+            rig.typed(&[code]);
+            serve(rig);
+        }
+    }
+
+    const PASSWORD: &str = "password_field";
+
+    #[test]
+    fn keys_typed_in_a_password_field_are_not_recorded() {
+        let mut rig = Rig::new();
+        password(&rig, Some(true));
+        focus(&rig, 1);
+        // The first key is recorded until the worker answers, then dropped.
+        rig.typed(&[5]);
+        assert_eq!(rig.shared().line().typed.snapshot().keys.len(), 1);
+        serve(&mut rig);
+        for code in [5, 4, SPACE, 5] {
+            typed_and_served(&mut rig, &[code]);
+            let line = rig.shared().line();
+            assert!(line.typed.is_empty() && line.memory.is_empty() && line.secret);
+        }
+        assert!(rig.shared().holds_keys());
+        // The hot key: the sound, nothing sent, nothing read.
+        accessibility(&rig, Probe::Text("gh".into()));
+        assert_eq!(run_selection(&mut rig), ["beep", "release"]);
+        let (record, names) = record(&rig);
+        assert_eq!(names[3], PASSWORD);
+        assert_eq!(record.details.typed, 0);
+        assert!(rig.worker.screen.reads.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn keys_typed_before_the_field_was_recognised_are_dropped() {
+        let mut rig = Rig::new();
+        password(&rig, Some(true));
+        rig.typed(&[5, 4, 5]);
+        assert_eq!(run_selection(&mut rig), ["beep", "release"]);
+        assert!(rig.shared().line().typed.is_empty());
+    }
+
+    #[test]
+    fn leaving_the_password_field_resumes_with_an_empty_line() {
+        let mut rig = Rig::new();
+        password(&rig, Some(true));
+        typed_and_served(&mut rig, &[5, 4]);
+        // A click elsewhere: recorded from the first key on.
+        password(&rig, Some(false));
+        click(&mut rig);
+        serve(&mut rig);
+        typed_and_served(&mut rig, &[5, 4]);
+        {
+            let line = rig.shared().line();
+            assert!(!line.secret);
+            assert_eq!(line.typed.snapshot().keys.len(), 2);
+        }
+        assert_eq!(run_selection(&mut rig)[0], "type 2 пр");
+    }
+
+    #[test]
+    fn a_word_whose_start_was_left_out_is_not_converted() {
+        let mut rig = Rig::new();
+        password(&rig, Some(true));
+        typed_and_served(&mut rig, &[5]);
+        // The focus moved without a key or a click: the next key is left out, and the answer
+        // to it ends the secrecy.
+        password(&rig, Some(false));
+        typed_and_served(&mut rig, &[4, 5]);
+        let line = rig.shared().line();
+        assert!(!line.secret && line.typed.is_empty());
+    }
+
+    #[test]
+    fn where_the_field_cannot_be_read_things_stay_as_they_were() {
+        let mut rig = Rig::new();
+        password(&rig, None);
+        typed_and_served(&mut rig, &[5, 4]);
+        assert_eq!(rig.shared().line().typed.snapshot().keys.len(), 2);
+        assert_eq!(run_selection(&mut rig)[0], "type 2 пр");
+        // Seen as a password field and not readable now: still refused.
+        let mut rig = Rig::new();
+        password(&rig, Some(true));
+        typed_and_served(&mut rig, &[5]);
+        password(&rig, None);
+        assert_eq!(run_selection(&mut rig), ["beep", "release"]);
+    }
+
+    #[test]
+    fn nothing_is_kept_for_the_memory_of_a_password_field() {
+        let mut rig = Rig::new();
+        focus(&rig, 1);
+        typed_and_served(&mut rig, &[5, 4]);
+        // Left, so that the word is kept for the field.
+        click(&mut rig);
+        serve(&mut rig);
+        assert!(!rig.shared().line().memory.is_empty());
+        // Back in it, and it is now a password field.
+        password(&rig, Some(true));
+        click(&mut rig);
+        serve(&mut rig);
+        assert!(rig.shared().line().memory.is_empty());
+        // Typed there and left: nothing is parked.
+        typed_and_served(&mut rig, &[5, 4]);
+        password(&rig, Some(false));
+        focus(&rig, 2);
+        click(&mut rig);
+        serve(&mut rig);
+        assert!(rig.shared().line().memory.is_empty());
+    }
+
+    #[test]
+    fn the_worker_is_asked_after_what_may_move_the_focus_and_at_a_new_word() {
+        let mut rig = Rig::new();
+        let asked = |rig: &mut Rig| {
+            let mut guards = 0;
+            while let Ok(job) = rig.jobs.try_recv() {
+                guards += usize::from(matches!(job, Job::Guard));
+            }
+            guards
+        };
+        rig.typed(&[5]);
+        assert_eq!(asked(&mut rig), 1);
+        rig.typed(&[4]);
+        assert_eq!(asked(&mut rig), 0);
+        rig.typed(&[SPACE, 5]);
+        assert_eq!(asked(&mut rig), 1);
+        click(&mut rig);
+        assert_eq!(asked(&mut rig), 1);
     }
 }

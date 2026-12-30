@@ -25,6 +25,7 @@ use objc2_foundation::{
     NSNotificationSuspensionBehavior, NSObject, NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer,
 };
 use transliterust::core::key_caps;
+use transliterust::core::outcome::log_level;
 use transliterust::core::settings::Settings;
 use transliterust::core::types::{InputEvent, Status};
 use transliterust::platform::macos::clipboard::MacClipboard;
@@ -39,7 +40,9 @@ use transliterust::platform::macos::status_item::{CLOSE_PANEL, MenuBar};
 use transliterust::platform::macos::system_shortcuts::input_source_keys;
 use transliterust::platform::macos::{app_kind, autostart, ffi};
 use transliterust::platform::{Alert, AppControl, LayoutProvider, SettingsStore};
-use transliterust::worker::{Engine, Front, Job, ReleaseKeys, SCREEN_SETTLE, Shared, Worker};
+use transliterust::worker::{
+    Engine, Front, Job, Journal, ReleaseKeys, SCREEN_SETTLE, Shared, Worker,
+};
 
 /// How often the taps and the current layout are checked, in case a notification was lost.
 const CHECK_SECONDS: f64 = 1.0;
@@ -196,6 +199,10 @@ impl App {
         // Keys typed under secure input are not seen: the older ones are stale.
         if ffi::secure_input_enabled() {
             self.shared.forget();
+        }
+        // The focus may have moved to a password field without a key or a click.
+        if self.shared.holds_keys() && self.jobs.send(Job::Guard).is_err() {
+            log::warn!("the worker is not running");
         }
         self.shared.expire();
         // Changed in System Settings while the application runs.
@@ -360,7 +367,7 @@ fn check_periodically(app: &Rc<App>) {
     reason = "the log did not start, so stderr is the only place left"
 )]
 fn init_log() {
-    let logger = oslog::OsLogger::new("local.transliterust").level_filter(log::LevelFilter::Info);
+    let logger = oslog::OsLogger::new("local.transliterust").level_filter(log::LevelFilter::Debug);
     if logger.init().is_err() {
         eprintln!("transliterust: the system log is not available");
     }
@@ -375,10 +382,10 @@ fn main() {
     let application = NSApplication::sharedApplication(mtm);
     application.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
 
-    let shared = Arc::new(Shared::default());
-    shared
-        .settings
-        .store(Arc::new(DefaultsStore::default().load()));
+    let settings = DefaultsStore::default().load();
+    let journal = Journal::system_log(log_level(settings.persist_outcome_log));
+    let shared = Arc::new(Shared::with_journal(journal));
+    shared.settings.store(Arc::new(settings));
     let layouts = MacLayouts::default();
     let current_tap = CurrentTap::default();
     let (jobs, queue) = mpsc::channel();

@@ -86,6 +86,17 @@ names!(
     }
 );
 
+/// The level of the line about a hot key. The line says which application was in front and
+/// when: at `Debug`, which the system log takes as "info", macOS keeps it in memory only.
+/// `Info`, which the system log takes as "default", it keeps on disk.
+pub fn log_level(persist: bool) -> log::Level {
+    if persist {
+        log::Level::Info
+    } else {
+        log::Level::Debug
+    }
+}
+
 names!(
     /// The rule that decided, when nothing was converted.
     Rule {
@@ -95,6 +106,7 @@ names!(
         ExcludedApp = "excluded_application",
         Busy = "operation_running",
         SecureInput = "secure_input",
+        PasswordField = "password_field",
         Replayed = "replayed_trigger",
         NoPair = "no_layout_pair",
         OutsidePair = "layout_outside_pair",
@@ -220,6 +232,12 @@ impl fmt::Display for Record {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_line_is_kept_in_memory_unless_it_is_asked_for() {
+        assert_eq!(log_level(false), log::Level::Debug);
+        assert_eq!(log_level(true), log::Level::Info);
+    }
 
     #[test]
     fn everything_but_the_application_is_a_plain_value() {

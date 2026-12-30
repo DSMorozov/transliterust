@@ -70,6 +70,12 @@ pub trait ScreenReader {
         None
     }
 
+    /// Whether the focused element is a password field; `None` if that cannot be read.
+    /// Reads no text.
+    fn password_field(&self, _limit: Duration) -> Option<bool> {
+        None
+    }
+
     /// The text that the focused terminal shows. May be up to half a second old.
     fn screen_text(&self, _limit: Duration) -> Option<String> {
         None
