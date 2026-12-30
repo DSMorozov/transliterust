@@ -2,7 +2,9 @@
 name = "transliterust"
 version = "0.1.0"
 edition = "2024"
-description = "Switches the keyboard layout of the selected text or the last typed word"
+description = "Re-types the selected text or the last typed word in the other keyboard layout and switches to it"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/DSMorozov/transliterust"
 publish = false
 
 [dependencies]
