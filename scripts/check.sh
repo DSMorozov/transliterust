@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Checks to pass before a change goes to main: format, lints, tests, Info.plist.
+# Checks to pass before a change goes to main: format, lints, tests, Info.plist, shell syntax.
 # Installs nothing, but on a fresh clone cargo downloads the crates listed in Cargo.lock from
 # the network. The Rust toolchain is pinned only for the build on GitHub
 # (.github/workflows/build.yml): as warnings are errors (-D warnings), a local Rust update can
@@ -34,5 +34,9 @@ step "format" cargo fmt --check
 step "clippy" cargo clippy --all-targets --locked -- -D warnings
 step "tests" cargo test --locked
 step "Info.plist" plutil -lint packaging/Info.plist
+# One file per call: "bash -n" reads only the first of several.
+for script in install.sh scripts/*.sh .githooks/pre-push; do
+    step "syntax $script" bash -n "$script"
+done
 
 exit "$failed"
