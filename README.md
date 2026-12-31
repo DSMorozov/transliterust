@@ -35,27 +35,57 @@ finds this out only after it has started; they are listed under
 
 ## Install
 
-The application is downloaded from the
-[Releases page](https://github.com/DSMorozov/transliterust/releases). The download is
-`Transliterust-<version>.zip`, with a checksum in `Transliterust-<version>.zip.sha256`.
+Install with Terminal (recommended). Downloading with a browser also works, but then macOS blocks
+the first start and you have to lift the block yourself.
 
-### With Finder
+### With Terminal (recommended)
 
-1. Open the [Releases page](https://github.com/DSMorozov/transliterust/releases) and download
-   `Transliterust-<version>.zip` of the latest release.
-2. Double-click the zip to unpack it. (Some browsers unpack it on their own.)
-3. Drag `Transliterust.app` to the **Applications** folder.
-4. Open `Transliterust.app` from Applications. macOS refuses to open it, because the build is not
-   notarized by Apple. Close the message; do not choose **Move to Trash**.
-5. Open **System Settings > Privacy & Security**, scroll down to the message about Transliterust
-   and click **Open Anyway**. Confirm with your password or Touch ID.
-6. The icon appears in the menu bar. The application has no Dock icon and no window of its own.
-7. [Grant the permission](#grant-the-permission).
+Paste this line into Terminal:
 
-### With Terminal
+```sh
+curl -fsSL https://raw.githubusercontent.com/DSMorozov/transliterust/main/install.sh | bash
+```
 
-This uses only tools that come with macOS. No GitHub account or sign-in is needed. Run the steps in
-one Terminal window.
+It uses only tools that come with macOS, never uses `sudo`, and needs no GitHub account. The script
+([install.sh](install.sh)):
+
+- downloads the latest release from this repository and checks it: the SHA-256 checksum, the code
+  signature and the application's identifier;
+- installs into `/Applications`, or into `~/Applications` if your account cannot write to
+  `/Applications`. If a copy is already in the other of the two folders, it stops;
+- over an installed copy, requires the same signer as that copy's, quits it if it is running and
+  replaces it. If a step fails, the installed copy stays;
+- starts the application and tells you which [permission](#grant-the-permission) to grant.
+
+A file downloaded with `curl` is not marked as downloaded from the internet, so macOS does not show
+the block described [below](#with-a-browser). It also means that macOS does not check the
+application for you: install only from this repository. The checksum comes from the same release as
+the application, so it shows that the download is complete, not who made it.
+
+To read the script before you run it, download it, look at it and then run the file:
+
+```sh
+cd "$(mktemp -d)"
+curl -fsSLO https://raw.githubusercontent.com/DSMorozov/transliterust/main/install.sh
+less install.sh
+bash install.sh
+```
+
+`bash install.sh 0.1.1` installs that release instead of the latest one. These variables change
+what the script does; with the one-line form, put them before `bash`, as in
+`curl -fsSL <address> | TRANSLITERUST_NO_LAUNCH=1 bash`.
+
+| Variable | Effect |
+| --- | --- |
+| `TRANSLITERUST_VERSION` | Release to install, for example `0.1.1`. |
+| `TRANSLITERUST_DEST` | Folder to install into or remove from. |
+| `TRANSLITERUST_FORCE=1` | Replace an installed copy that has a different signer, or one that cannot be verified. |
+| `TRANSLITERUST_NO_LAUNCH=1` | Do not start the application. |
+
+### With Terminal, command by command
+
+If you do not want to run a script, run the commands yourself, in one Terminal window. They are for
+a first installation; to replace an installed copy, see [Update](#update).
 
 1. Go to an empty temporary folder:
 
@@ -79,10 +109,12 @@ one Terminal window.
    shasum -a 256 -c Transliterust-*.zip.sha256
    ```
 
-4. Unpack into Applications:
+4. Unpack into Applications and check the signature. The second command prints nothing when the
+   signature is valid:
 
    ```sh
    ditto -x -k Transliterust-*.zip /Applications
+   codesign --verify --deep --strict /Applications/Transliterust.app
    ```
 
 5. Start it:
@@ -93,36 +125,79 @@ one Terminal window.
 
 6. [Grant the permission](#grant-the-permission).
 
-A file downloaded this way is not normally marked as downloaded from the internet, so macOS does
-not show the block described above. It also means that macOS does not check it for you: install
-only from this repository.
+### With a browser
+
+A browser marks what it downloads as coming from the internet (the *quarantine* attribute). macOS
+starts a marked application only if Apple has notarized it, that is, checked it in advance. This
+build is not notarized, so macOS refuses to open it until you remove the mark or allow the
+application.
+
+1. Open the [Releases page](https://github.com/DSMorozov/transliterust/releases) and download
+   `Transliterust-<version>.zip` of the latest release.
+2. Double-click the zip to unpack it. (Some browsers unpack it on their own.)
+3. Drag `Transliterust.app` to the **Applications** folder.
+4. Lift the block in one of two ways.
+   - In Terminal, remove the mark, then open the application:
+
+     ```sh
+     xattr -dr com.apple.quarantine /Applications/Transliterust.app
+     open /Applications/Transliterust.app
+     ```
+
+   - Or without Terminal: open `Transliterust.app` from Applications. macOS refuses; close the
+     message and do not choose **Move to Trash**. Then open **System Settings > Privacy &
+     Security**, scroll down to the message about Transliterust and click **Open Anyway**. Confirm
+     with your password or Touch ID.
+5. The icon appears in the menu bar. The application has no Dock icon and no window of its own.
+6. [Grant the permission](#grant-the-permission).
 
 ### Update
 
-One line: download, check, quit the running application, replace it, start it.
+Run the installation line again:
 
 ```sh
-d=$(mktemp -d) && repo=https://github.com/DSMorozov/transliterust && latest=$(curl -fsSL -o /dev/null -w '%{url_effective}' "$repo/releases/latest") && v=${latest##*/v} && (cd "$d" && curl -fsSLO "$repo/releases/download/v$v/Transliterust-$v.zip" && curl -fsSLO "$repo/releases/download/v$v/Transliterust-$v.zip.sha256" && shasum -a 256 -c Transliterust-$v.zip.sha256) && osascript -e 'quit app id "local.transliterust"' && rm -rf /Applications/Transliterust.app && ditto -x -k "$d"/Transliterust-$v.zip /Applications && open /Applications/Transliterust.app
+curl -fsSL https://raw.githubusercontent.com/DSMorozov/transliterust/main/install.sh | bash
 ```
 
-The `quit app` step ends the application without its own **Quit**. If it was still waiting to put
-your clipboard back (a few seconds, after a copy or paste that was late), that is not done.
+By hand: download and check the new release (steps 1 to 3 of
+[command by command](#with-terminal-command-by-command)). Then quit the application with **Quit**
+in its settings panel, and in the same Terminal window replace it:
 
-The permission is tied to the application's identifier and signature. If a release is signed with
-a different certificate, macOS asks for the permission again.
+```sh
+rm -rf /Applications/Transliterust.app
+ditto -x -k Transliterust-*.zip /Applications
+codesign --verify --deep --strict /Applications/Transliterust.app
+open /Applications/Transliterust.app
+```
+
+If your copy is in `~/Applications`, use that folder in these commands.
+
+The permission is tied to the application's identifier and signature, so after an update it
+normally stays. If a release is signed with a different certificate, the script stops and says so;
+after you replace the application all the same, macOS asks for the permission again.
+
+The script quits the application without its own **Quit**. If it was still waiting to put your
+clipboard back (a few seconds, after a copy or paste that was late), that is not done.
 
 ### Uninstall
 
 1. If you turned on **Launch at login**, turn it off in the settings panel.
-2. Click **Quit** in the settings panel.
-3. Delete the application and its settings:
+2. Quit and remove the application:
 
    ```sh
-   rm -rf /Applications/Transliterust.app
+   curl -fsSL https://raw.githubusercontent.com/DSMorozov/transliterust/main/install.sh | bash -s -- --uninstall
+   ```
+
+   By hand instead: click **Quit** in the settings panel, then run
+   `rm -rf /Applications/Transliterust.app` (or remove the copy in `~/Applications`).
+
+3. To delete the settings as well:
+
+   ```sh
    defaults delete local.transliterust
    ```
 
-   If no setting was ever stored, the last command only prints an error; that is harmless.
+   If no setting was ever stored, this only prints an error; that is harmless.
 
 4. In **System Settings > Privacy & Security**, open the section named in the table below, select
    Transliterust and remove it with the **-** button.
