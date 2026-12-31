@@ -20,7 +20,8 @@
 #
 # Two copies of Transliterust must never run together: both would watch the keyboard. So before the
 # new copy is started, every running one is quit, by its process id, wherever it runs from; a copy
-# outside the destination stays on disk. With TRANSLITERUST_NO_LAUNCH=1 the new copy is not started:
+# outside the destination stays on disk. A copy is an application bundle with this identifier:
+# another program that only has the same name is reported and left alone. With TRANSLITERUST_NO_LAUNCH=1 the new copy is not started:
 # then only a copy that is being replaced is quit, and nothing when there is none to replace.
 #
 # Uses only tools that come with macOS, never uses sudo, and downloads from GitHub releases only.
@@ -47,6 +48,7 @@ FINISHED=0
 CHANGED=0
 QUIT_TARGET=0
 QUIT_OTHER=
+UNINSTALLING=0
 
 say() {
     printf '%s\n' "$*"
@@ -63,20 +65,39 @@ usage() {
     say "             TRANSLITERUST_NO_LAUNCH=1"
 }
 
+# True when the executable belongs to a Transliterust application bundle.
+is_copy_executable() {
+    case $1 in
+    *.app/"$EXECUTABLE") is_ours "${1%/"$EXECUTABLE"}" ;;
+    *) return 1 ;;
+    esac
+}
+
+another_copy_runs() {
+    local pid
+    for pid in $(all_pids); do
+        ! is_copy_executable "$(executable_of "$pid")" || return 0
+    done
+    return 1
+}
+
 # After a failure: starts again the copy that was quit (one only), or says that it is stopped.
 restart_quit_copy() {
-    local app= pid
-    if [ "$QUIT_TARGET" -eq 1 ] && [ -d "$TARGET" ]; then
+    local app=
+    if [ "$QUIT_TARGET" -eq 1 ]; then
         app=$TARGET
     elif [ -n "$QUIT_OTHER" ]; then
         app=$QUIT_OTHER
     fi
     [ -n "$app" ] || return 0
-    # Not a second copy next to one that is still running.
-    for pid in $(all_pids); do
-        [ -z "$(executable_of "$pid")" ] || return 0
-    done
-    if [ "${TRANSLITERUST_NO_LAUNCH:-}" != 1 ] && [ "${app%.app}" != "$app" ] && open "$app"; then
+    if [ "$UNINSTALLING" -eq 1 ]; then
+        # What is left of the bundle can be damaged: not started.
+        printf 'install.sh: Transliterust was quit and the removal did not finish: %s\n' "$app" >&2
+    elif [ "${TRANSLITERUST_NO_LAUNCH:-}" = 1 ]; then
+        printf 'install.sh: Transliterust was quit and was not started again: %s\n' "$app" >&2
+    elif another_copy_runs; then
+        printf 'install.sh: Transliterust was quit: %s. Another copy is running, so it was not started.\n' "$app" >&2
+    elif [ -d "$app" ] && open "$app"; then
         printf 'install.sh: Transliterust had been quit; it was started again from %s\n' "$app" >&2
     else
         printf 'install.sh: Transliterust was quit and is not running; start it again: %s\n' "$app" >&2
@@ -144,6 +165,9 @@ choose_destination() {
             DEST=$(cd "$DEST" && pwd -P) || die "cannot open $TRANSLITERUST_DEST."
             [ "$DEST" != / ] || die 'TRANSLITERUST_DEST must not be "/".'
         fi
+        case $DEST in
+        *.[aA][pP][pP]) die "TRANSLITERUST_DEST is the folder to install into, not an application: $DEST" ;;
+        esac
         return
     fi
     [ -n "${HOME:-}" ] || die "HOME is not set; set TRANSLITERUST_DEST."
@@ -165,9 +189,10 @@ all_pids() {
     pgrep -x -U "$(id -u)" transliterust 2>/dev/null || true
 }
 
-# The executable of a process; empty when there is no such process.
+# The executable of a process; empty when there is no such process. In a locale without UTF-8 lsof
+# escapes non-ASCII letters of the path.
 executable_of() {
-    lsof -a -p "$1" -d txt -Fn 2>/dev/null | sed -n 's/^n//p' | sed -n 1p || true
+    LC_ALL=en_US.UTF-8 lsof -a -p "$1" -d txt -Fn 2>/dev/null | sed -n 's/^n//p' | sed -n 1p || true
 }
 
 wait_until_gone() {
@@ -207,7 +232,11 @@ quit_copies() {
             quit_process "$pid" "$executable"
             QUIT_TARGET=1
         elif [ "$scope" = all ]; then
-            app=${executable%/$EXECUTABLE}
+            if ! is_copy_executable "$executable"; then
+                say "Left alone, not a Transliterust application: $executable (process $pid)"
+                continue
+            fi
+            app=${executable%/"$EXECUTABLE"}
             say "Quitting another running copy: $app"
             quit_process "$pid" "$executable"
             QUIT_OTHER=$app
@@ -423,6 +452,7 @@ install_app() {
 }
 
 uninstall_app() {
+    UNINSTALLING=1
     if [ -n "${TRANSLITERUST_DEST:-}" ]; then
         choose_destination
     elif has_copy "$SYSTEM_APPS" && has_copy "$USER_APPS"; then
