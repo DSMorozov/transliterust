@@ -54,8 +54,8 @@ The application is downloaded from the
 
 ### With Terminal
 
-This needs the [GitHub CLI](https://cli.github.com) (`gh`). While the repository is private, `gh`
-must be signed in (`gh auth login`) with an account that has access to it.
+This uses only tools that come with macOS. No GitHub account or sign-in is needed. Run the steps in
+one Terminal window.
 
 1. Go to an empty temporary folder:
 
@@ -66,7 +66,11 @@ must be signed in (`gh auth login`) with an account that has access to it.
 2. Download the latest release:
 
    ```sh
-   gh release download --repo DSMorozov/transliterust --pattern 'Transliterust-*'
+   repo=https://github.com/DSMorozov/transliterust
+   latest=$(curl -fsSL -o /dev/null -w '%{url_effective}' "$repo/releases/latest")
+   v=${latest##*/v}
+   curl -fsSLO "$repo/releases/download/v$v/Transliterust-$v.zip"
+   curl -fsSLO "$repo/releases/download/v$v/Transliterust-$v.zip.sha256"
    ```
 
 3. Check the download. The command must print `OK`:
@@ -98,7 +102,7 @@ only from this repository.
 One line: download, check, quit the running application, replace it, start it.
 
 ```sh
-d=$(mktemp -d) && gh release download --repo DSMorozov/transliterust --pattern 'Transliterust-*' --dir "$d" && (cd "$d" && shasum -a 256 -c Transliterust-*.zip.sha256) && osascript -e 'quit app id "local.transliterust"' && rm -rf /Applications/Transliterust.app && ditto -x -k "$d"/Transliterust-*.zip /Applications && open /Applications/Transliterust.app
+d=$(mktemp -d) && repo=https://github.com/DSMorozov/transliterust && latest=$(curl -fsSL -o /dev/null -w '%{url_effective}' "$repo/releases/latest") && v=${latest##*/v} && (cd "$d" && curl -fsSLO "$repo/releases/download/v$v/Transliterust-$v.zip" && curl -fsSLO "$repo/releases/download/v$v/Transliterust-$v.zip.sha256" && shasum -a 256 -c Transliterust-$v.zip.sha256) && osascript -e 'quit app id "local.transliterust"' && rm -rf /Applications/Transliterust.app && ditto -x -k "$d"/Transliterust-$v.zip /Applications && open /Applications/Transliterust.app
 ```
 
 The `quit app` step ends the application without its own **Quit**. If it was still waiting to put

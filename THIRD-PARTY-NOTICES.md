@@ -9,7 +9,9 @@ Not listed, because no code of theirs is in the macOS binary:
 - `rustversion` (a macro that runs only while compiling), `cc`, `find-msvc-tools` and
   `shlex` (used only by build scripts);
 - `redox_syscall` and `windows-link`, which `Cargo.lock` names for other operating systems
-  and which are not built on macOS.
+  and which are not built on macOS;
+- `objc2-io-surface`, an optional dependency that `Cargo.lock` names and no enabled feature
+  turns on.
 
 The binary also contains the Rust standard library, Copyright (c) The Rust Project
 Contributors, licensed under MIT OR Apache-2.0 (https://github.com/rust-lang/rust).
