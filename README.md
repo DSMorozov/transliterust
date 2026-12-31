@@ -43,44 +43,49 @@ the first start and you have to lift the block yourself.
 Paste this line into Terminal:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/DSMorozov/transliterust/main/install.sh | bash
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/DSMorozov/transliterust/main/install.sh | bash
 ```
 
 It uses only tools that come with macOS, never uses `sudo`, and needs no GitHub account. The script
 ([install.sh](install.sh)):
 
 - downloads the latest release from this repository and checks it: the SHA-256 checksum, the code
-  signature and the application's identifier;
+  signature, the application's identifier and that the signature comes from an Apple-issued
+  certificate;
 - installs into `/Applications`, or into `~/Applications` if your account cannot write to
   `/Applications`. If a copy is already in the other of the two folders, it stops;
 - over an installed copy, requires the same signer as that copy's, quits it if it is running and
   replaces it. If a step fails, the installed copy stays;
+- quits every other running copy of Transliterust before it starts the new one, names its folder
+  and leaves it on disk;
 - starts the application and tells you which [permission](#grant-the-permission) to grant.
 
 A file downloaded with `curl` is not marked as downloaded from the internet, so macOS does not show
 the block described [below](#with-a-browser). It also means that macOS does not check the
 application for you: install only from this repository. The checksum comes from the same release as
-the application, so it shows that the download is complete, not who made it.
+the application, so it shows that the download is complete, not who made it. The signature check
+shows that the application is signed with an Apple-issued certificate and unchanged since signing,
+not who the signer is.
 
 To read the script before you run it, download it, look at it and then run the file:
 
 ```sh
 cd "$(mktemp -d)"
-curl -fsSLO https://raw.githubusercontent.com/DSMorozov/transliterust/main/install.sh
+curl --proto '=https' --tlsv1.2 -fsSLO https://raw.githubusercontent.com/DSMorozov/transliterust/main/install.sh
 less install.sh
 bash install.sh
 ```
 
 `bash install.sh 0.1.1` installs that release instead of the latest one. These variables change
 what the script does; with the one-line form, put them before `bash`, as in
-`curl -fsSL <address> | TRANSLITERUST_NO_LAUNCH=1 bash`.
+`curl ... | TRANSLITERUST_NO_LAUNCH=1 bash`.
 
 | Variable | Effect |
 | --- | --- |
 | `TRANSLITERUST_VERSION` | Release to install, for example `0.1.1`. |
-| `TRANSLITERUST_DEST` | Folder to install into or remove from. |
-| `TRANSLITERUST_FORCE=1` | Replace an installed copy that has a different signer, or one that cannot be verified. |
-| `TRANSLITERUST_NO_LAUNCH=1` | Do not start the application. |
+| `TRANSLITERUST_DEST` | Folder to install into or remove from: a full path, not `/`. |
+| `TRANSLITERUST_FORCE=1` | Replace an installed copy that has a different signer, or one that cannot be verified. No effect on `--uninstall`. |
+| `TRANSLITERUST_NO_LAUNCH=1` | Do not start the application. Other running copies are then left running. |
 
 ### With Terminal, command by command
 
@@ -97,10 +102,10 @@ a first installation; to replace an installed copy, see [Update](#update).
 
    ```sh
    repo=https://github.com/DSMorozov/transliterust
-   latest=$(curl -fsSL -o /dev/null -w '%{url_effective}' "$repo/releases/latest")
+   latest=$(curl --proto '=https' --tlsv1.2 -fsSL -o /dev/null -w '%{url_effective}' "$repo/releases/latest")
    v=${latest##*/v}
-   curl -fsSLO "$repo/releases/download/v$v/Transliterust-$v.zip"
-   curl -fsSLO "$repo/releases/download/v$v/Transliterust-$v.zip.sha256"
+   curl --proto '=https' --tlsv1.2 -fsSLO "$repo/releases/download/v$v/Transliterust-$v.zip"
+   curl --proto '=https' --tlsv1.2 -fsSLO "$repo/releases/download/v$v/Transliterust-$v.zip.sha256"
    ```
 
 3. Check the download. The command must print `OK`:
@@ -109,17 +114,20 @@ a first installation; to replace an installed copy, see [Update](#update).
    shasum -a 256 -c Transliterust-*.zip.sha256
    ```
 
-4. Unpack into Applications and check the signature. The second command prints nothing when the
-   signature is valid:
+4. Unpack in the temporary folder and check the signature. The second command prints nothing when
+   the application is signed with an Apple-issued certificate and unchanged since signing (it does
+   not show who the signer is):
 
    ```sh
-   ditto -x -k Transliterust-*.zip /Applications
-   codesign --verify --deep --strict /Applications/Transliterust.app
+   ditto -x -k Transliterust-*.zip .
+   codesign --verify --deep --strict -R '=anchor apple generic and identifier "local.transliterust"' Transliterust.app
    ```
 
-5. Start it:
+5. Copy it into Applications and start it. If another copy of Transliterust is running, quit it
+   first:
 
    ```sh
+   ditto Transliterust.app /Applications/Transliterust.app
    open /Applications/Transliterust.app
    ```
 
@@ -156,17 +164,16 @@ application.
 Run the installation line again:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/DSMorozov/transliterust/main/install.sh | bash
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/DSMorozov/transliterust/main/install.sh | bash
 ```
 
-By hand: download and check the new release (steps 1 to 3 of
+By hand: download, unpack and check the new release (steps 1 to 4 of
 [command by command](#with-terminal-command-by-command)). Then quit the application with **Quit**
 in its settings panel, and in the same Terminal window replace it:
 
 ```sh
 rm -rf /Applications/Transliterust.app
-ditto -x -k Transliterust-*.zip /Applications
-codesign --verify --deep --strict /Applications/Transliterust.app
+ditto Transliterust.app /Applications/Transliterust.app
 open /Applications/Transliterust.app
 ```
 
@@ -185,7 +192,7 @@ clipboard back (a few seconds, after a copy or paste that was late), that is not
 2. Quit and remove the application:
 
    ```sh
-   curl -fsSL https://raw.githubusercontent.com/DSMorozov/transliterust/main/install.sh | bash -s -- --uninstall
+   curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/DSMorozov/transliterust/main/install.sh | bash -s -- --uninstall
    ```
 
    By hand instead: click **Quit** in the settings panel, then run
